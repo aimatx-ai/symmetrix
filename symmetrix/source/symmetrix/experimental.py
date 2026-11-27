@@ -34,6 +34,37 @@ class MACEFoundation(BaseCalculator):
         if a.pbc.all():
             self.results["stress"] = _stress(virial, a)
 
+    def energies_of(self, positions, numbers, cells, first, pbc=True):
+        """Energies (eV) of several structures in one call, without forces or stress.
+
+        Structure s has the atoms first[s]:first[s+1] of positions and numbers and the cell cells[s]; pbc is one set
+        of flags for all structures, or one per structure. On the GPU, structures that follow each other with the
+        same cell are evaluated together, and only the passes the energy needs are run; where such structures are
+        mostly the same atoms (equal positions and elements), what does not depend on the others is computed once,
+        and kept for the calls that follow: an atom with the same atoms around it as in an earlier call takes its
+        features, and its energy if those atoms have theirs unchanged too, from there.
+
+        Returns the energies and a mask of the structures with a pair closer than the model's r_min, which have no
+        energy (calculate raises for them).
+        """
+        cells = np.ascontiguousarray(cells, dtype=np.float64).reshape(-1, 3, 3)
+        pbc = np.asarray(pbc, dtype=bool)
+        if pbc.ndim < 2:
+            # one set of flags for all structures
+            flags = np.empty((len(cells), 3), dtype=bool)
+            flags[:] = pbc
+            pbc = flags
+        else:
+            pbc = np.ascontiguousarray(np.broadcast_to(pbc, (len(cells), 3)))
+        energies, refused = self.evaluator.compute_energies(
+            np.ascontiguousarray(positions, dtype=np.float64),
+            np.ascontiguousarray(numbers, dtype=np.int32),
+            cells,
+            np.ascontiguousarray(first, dtype=np.int32),
+            pbc,
+        )
+        return energies, refused
+
 
 class NequIPFoundation(BaseCalculator):
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]

@@ -84,6 +84,11 @@ template <class T> struct Buffer {
         cudaMemcpyAsync(p, v.data(), v.size()*sizeof(T), cudaMemcpyHostToDevice, s);
         cudaStreamSynchronize(s);
     }
+    // upload without the wait for it: v must stay as it is until s is synchronized
+    void queue(const std::vector<T>& v, cudaStream_t s) {
+        reserve(v.size());
+        cudaMemcpyAsync(p, v.data(), v.size()*sizeof(T), cudaMemcpyHostToDevice, s);
+    }
     operator T*() const { return p; }
 };
 

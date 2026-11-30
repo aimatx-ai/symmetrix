@@ -65,6 +65,46 @@ class MACEFoundation(BaseCalculator):
         )
         return energies, refused
 
+    def forces_of(self, positions, numbers, cells, first, pbc=True):
+        """Energies (eV), forces (eV/A) and stresses (eV/A^3, as 3x3 matrices) of several structures in one call.
+
+        The structures are given as for energies_of, and each has its own cell. On the GPU they are evaluated
+        one after the other, and the candidate pairs of each are kept on the device from one call to the next: a call for the same atoms
+        (the next step of a simulation) searches them again only when an atom has moved, apart from the strain of
+        the cell, by about half the skin. Every call tests the candidates against the cutoff, so the pairs of a
+        structure are those of calculate at every call, in an order that may differ; the results agree with
+        calculate to rounding.
+
+        Returns the energies, the forces of all atoms, the stresses (zero for a structure that is not periodic in
+        all directions) and a mask of the structures that were not computed because a pair is closer than the
+        model's r_min, in the structure or in one evaluated with it: calculate serves those, and raises for such
+        a pair.
+        """
+        cells = np.ascontiguousarray(cells, dtype=np.float64).reshape(-1, 3, 3)
+        pbc = np.asarray(pbc, dtype=bool)
+        if pbc.ndim < 2:
+            # one set of flags for all structures
+            flags = np.empty((len(cells), 3), dtype=bool)
+            flags[:] = pbc
+            pbc = flags
+        else:
+            pbc = np.ascontiguousarray(np.broadcast_to(pbc, (len(cells), 3)))
+        energies, forces, virials, refused = self.evaluator.compute_batch(
+            np.ascontiguousarray(positions, dtype=np.float64),
+            np.ascontiguousarray(numbers, dtype=np.int32),
+            cells,
+            np.ascontiguousarray(first, dtype=np.int32),
+            pbc,
+        )
+        # the stress of calculate as a matrix; the virial is in LAMMPS order xx yy zz xy xz yz
+        stress = np.zeros((len(cells), 3, 3))
+        periodic = pbc.all(axis=1)
+        if periodic.any():
+            volume = np.abs(np.linalg.det(cells[periodic]))
+            scaled = -np.asarray(virials)[periodic] / volume[:, None]
+            stress[periodic] = scaled[:, [[0, 3, 4], [3, 1, 5], [4, 5, 2]]]
+        return energies, forces, stress, refused
+
 
 class NequIPFoundation(BaseCalculator):
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]

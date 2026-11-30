@@ -26,6 +26,20 @@ struct Evaluator {
             refused[s] = false;
         }
     }
+    // Energy, forces and virial of nsys structures, given as for compute_energies: energy[s] and the six numbers at
+    // virial + 6*s are what compute() gives for structure s alone, and forces has three numbers for every atom of x.
+    // refused[s] is set, and nothing of s has a meaning, when s was not computed because a pair is closer than the
+    // model's r_min, in s or in a structure computed with it. Here one compute() per structure, which throws for
+    // such a pair.
+    virtual void compute_batch(int nsys, const int* first, const double* x, const int* numbers, const double* cells,
+                               const bool* pbc, double* energy, double* forces, double* virial, bool* refused)
+    {
+        for (int s = 0; s < nsys; ++s) {
+            energy[s] = compute(first[s + 1] - first[s], x + 3*(size_t)first[s], numbers + first[s], cells + 9*s,
+                                pbc + 3*s, forces + 3*(size_t)first[s], virial + 6*s, nullptr);
+            refused[s] = false;
+        }
+    }
 };
 
 std::unique_ptr<Evaluator> mace_foundation_cpu(const std::string& file, const std::string& dtype, double skin);

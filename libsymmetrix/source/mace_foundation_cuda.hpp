@@ -28,6 +28,8 @@ template <class real> struct Model {
     const real* basis;
     const real* R1;
     const __half2* R1h;
+    // what the c2 and c3 of R1h are multiplied by (a power of two; 1 for the table of "float32-mixed")
+    float R1h_scale;
     unsigned* amax;
     const real *A0_splines, *A1_splines;
     const real *M0_weights, *M1_weights;
@@ -55,6 +57,9 @@ template <class real> struct Graph {
     double* node_energies;
     unsigned* err;
     real *X0, *X1, *Tg, *T_adj, *X_adj, *B1, *B1_adj, *M0s_adj, *M1, *M1_adj;
+    // the nodes n0 .. n1 - 1 that the passes over nodes take (all N of them, as graph() sets it), with the rows of
+    // all N nodes
+    int n0 = 0, n1 = 0;
 };
 
 }  // namespace mace_foundation
@@ -73,11 +78,16 @@ template <class T> struct Buffer {
     void reserve(size_t m) {
         if (m <= n and p) return;
         cudaFree(p);
-        n = m + m/8 + 1;
-        if (cudaMalloc(&p, n*sizeof(T)) != cudaSuccess) {
+        // empty until it has the memory, so that a caller that goes on after the error asks again
+        p = nullptr;
+        n = 0;
+        const size_t want = m + m/8 + 1;
+        if (cudaMalloc(&p, want*sizeof(T)) != cudaSuccess) {
+            p = nullptr;
             cudaGetLastError();
             throw std::runtime_error("MACEFoundation: out of device memory");
         }
+        n = want;
     }
     void upload(const std::vector<T>& v, cudaStream_t s) {
         reserve(v.size());
@@ -92,9 +102,11 @@ template <class T> struct Buffer {
     operator T*() const { return p; }
 };
 
+// us: for the products of the float evaluator on tensor cores, the power of two that undoes the scale of each
+// column of the output (that of the weights' halves), or nullptr
 template <class real>
 struct GemmDesc { const real *A, *B, *W; const __half *Bh, *Bl; real* C; int M, N, K, lda, ldc, tile0, shift,
-                 slot; bool trans; };
+                 slot; bool trans; const float* us; };
 
 }  // namespace
 
@@ -107,9 +119,23 @@ struct Weight {
     Buffer<Precision> w, tw;
     Buffer<__half> hi, lo, thi, tlo;
     int shift = 0;
+    // the float evaluator's halves are scaled by a power of two for each output of a block (a column of it
+    // without trans, a row with trans): un and ut have what undoes it, from n and t on for the block at off
+    struct Block { long off, n, t; };
+    std::vector<Block> blocks;
+    Buffer<float> un, ut;
+    const float* unscale(bool trans, long offset) const {
+        for (const Block& b : blocks)
+            if (b.off == offset) {
+                const float* u = trans ? ut.p : un.p;
+                return u ? u + (trans ? b.t : b.n) : nullptr;
+            }
+        return nullptr;
+    }
 };
 
-MACEFoundationCuda(const std::string& filename, const std::string& prefix);
+// compact: the float evaluator keeps the compact second-layer table as well (R1c, R1ch)
+MACEFoundationCuda(const std::string& filename, const std::string& prefix, bool compact = false);
 ~MACEFoundationCuda();
 
 // Basic model information
@@ -150,7 +176,10 @@ Buffer<double> node_energies, outputs;
 template <class Sh> void compute_first_layer(const Model<Precision>&, const Graph<Precision>&);
 template <class Sh> void compute_second_layer(const Model<Precision>&, const Graph<Precision>&);
 template <class Sh> void compute_readouts(const Model<Precision>&, const Graph<Precision>&);
-template <class Sh> void reverse_second_layer(const Model<Precision>&, const Graph<Precision>&);
+// edges: with the pass over the edges at its end (reverse_second_layer_edges), which a caller that takes the nodes
+// in ranges launches once every range has come that far
+template <class Sh> void reverse_second_layer(const Model<Precision>&, const Graph<Precision>&, bool edges = true);
+template <class Sh> void reverse_second_layer_edges(const Model<Precision>&, const Graph<Precision>&);
 template <class Sh> void reverse_first_layer(const Model<Precision>&, const Graph<Precision>&);
 
 // ZBL
@@ -183,6 +212,15 @@ Buffer<Precision> H1_bias, H1, H1_adj;
 Buffer<Precision> R1;
 Buffer<__half2> R1h;
 Buffer<Precision> Phi1, dPhi1;
+// the float evaluator's R1 also in the layout of R1 and R1h of "float32-mixed", 12 bytes a function instead of 16:
+// c0 and c1 in R1c, c2 and c3 times one power of two in R1ch, which R1c_scale undoes; R1ch is empty without it.
+// compact_model() reads them, for the launches the caller chooses.
+bool keep_compact = false;
+Buffer<Precision> R1c;
+Buffer<__half2> R1ch;
+float R1c_scale = 1;
+void compact_table(const std::vector<Precision>&, long, long);
+Model<Precision> compact_model() const;
 
 // A1
 Weight A1_weights;
@@ -206,6 +244,15 @@ Precision readout_2_scale_factor;
 Buffer<Precision> M0s_adj;
 
 // Matrix products
+// float_halves: the float evaluator has the weights' halves for products on tensor cores; split_large: products
+// that would go to cuBLAS go to them instead, each to float32 accuracy (set by the caller around a launch)
+bool float_halves = false;
+bool split_large = false;
+// with split_large: the products of every size go to them (the passes over ranges of nodes, whose products are
+// those of all the nodes cut in pieces)
+bool rows_always = false;
+// the tiles of those products that run with two steps of k in shared memory (two_stage_tiles)
+unsigned two_stage = 0;
 std::vector<GemmDesc<Precision>> queue;
 void gemm(bool, int, int, int, const Precision*, int, const Weight&, long, Precision*, int, int);
 void products();
@@ -326,19 +373,26 @@ template <class Sh, bool H, class real> struct R1Block {
     static constexpr int F = Sh::num_paths*Sh::C;
     const real* c;
     const __half2* h;
+    float s;
     __device__ R1Block(const Model<real>& M, int pair, int knot) {
         const long b = (long)pair*M.K + knot;
         c = M.R1 + b*(H ? 2 : 4)*F;
         h = H ? M.R1h + b*F : nullptr;
+        s = M.R1h_scale;
+    }
+    // c2 and c3 without the power of two they are kept with: exact, and c23 itself where s is 1
+    __device__ float2 upper(int f) const {
+        const float2 v = __half22float2(h[f]);
+        return make_float2(__fmul_rn(v.x, s), __fmul_rn(v.y, s));
     }
     __device__ real value(int f, real x) const {
         if constexpr (not H) return cubic(c, F, f, x);
-        const float2 c23 = __half22float2(h[f]);
+        const float2 c23 = upper(f);
         return c[f] + x*(c[F + f] + x*(c23.x + x*c23.y));
     }
     __device__ void value_deriv(int f, real x, real& v, real& d) const {
         if constexpr (not H) { cubic(c, F, f, x, v, d); return; }
-        const float2 c23 = __half22float2(h[f]);
+        const float2 c23 = upper(f);
         const real c1 = c[F + f];
         v = c[f] + x*(c1 + x*(c23.x + x*c23.y));
         d = c1 + x*(2*c23.x + 3*x*c23.y);
@@ -482,9 +536,9 @@ __device__ __forceinline__ void tree_adjoint(const real* w, const real* v, const
 constexpr int WARPS = 4;
 
 template <class real> __global__ void k_scale1(Model<real> M, Graph<real> G) {
-    const int n = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int n = G.n0 + int((blockIdx.x*blockDim.x + threadIdx.x) >> 5);
     const int lane = threadIdx.x & 31;
-    if (n >= G.N) return;
+    if (n >= G.n1) return;
     real s1 = 0;
     if (M.A1_splines)
         for (int e = G.start[n] + lane; e < G.start[n+1]; e += 32) {
@@ -497,9 +551,9 @@ template <class real> __global__ void k_scale1(Model<real> M, Graph<real> G) {
 }
 
 template <class real> __global__ void k_zbl(Model<real> M, Graph<real> G) {
-    const int n = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int n = G.n0 + int((blockIdx.x*blockDim.x + threadIdx.x) >> 5);
     const int lane = threadIdx.x & 31;
-    if (n >= G.N) return;
+    if (n >= G.n1) return;
     const int T = M.T;
     const int a = G.elem[n];
     const int* seg = G.seg + n*(T + 1);
@@ -543,10 +597,10 @@ __global__ void __launch_bounds__(NB, (NB == 96 ? 6 : 16)*4/sizeof(real)) k_Phi0
     constexpr int CB = NB/32;
     __shared__ Staged<real> st[CB][32];
     const int w = threadIdx.x >> 5;
-    const int n = CB*blockIdx.x + w;
+    const int n = G.n0 + CB*blockIdx.x + w;
     const int lane = threadIdx.x & 31;
     const int T = M.T;
-    if (n >= G.N) return;
+    if (n >= G.n1) return;
     const int a = G.elem[n];
     float m = 0;
     for (int b = blockIdx.y; b < T; b += gridDim.y) {
@@ -580,7 +634,7 @@ template <int NB, class real>
 __global__ void __launch_bounds__(2*NB, (NB == 32 ? 12 : NB == 96 ? 5 : 8)*4/sizeof(real)) k_Phi0_reverse(Model<real> M,
         Graph<real> G) {
     __shared__ Staged<real> st[32];
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int g = threadIdx.x/NB;
     const int f = threadIdx.x%NB;
     const int T = M.T;
@@ -624,7 +678,7 @@ template <class Sh, int LAYER, class real> __global__ void __launch_bounds__(Sh:
     using T = MTables<Sh, LAYER>;
     constexpr int C = Sh::CN;
     constexpr int NO = LAYER == 0 ? Sh::num_LM : 1;
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const real inv = Sh::gated ? 1.f : 1/(LAYER == 0 ? G.s0 : G.s1)[n];
     const real* x = Sh::gated ? (LAYER == 0 ? G.X0 : G.X1) : (LAYER == 0 ? G.A0 : G.A1);
@@ -652,7 +706,7 @@ __global__ void __launch_bounds__(Sh::CN) k_M_reverse(Model<real> M, Graph<real>
     constexpr int C = Sh::CN;
     constexpr int NO = LAYER == 0 ? Sh::num_LM : 1;
     __shared__ real part[C/32];
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const real inv = Sh::gated ? 1.f : 1/(LAYER == 0 ? G.s0 : G.s1)[n];
     const real* x = Sh::gated ? (LAYER == 0 ? G.X0 : G.X1) : (LAYER == 0 ? G.A0 : G.A1);
@@ -715,7 +769,7 @@ template <class Sh, bool H, int PG, class real>
 __device__ __forceinline__ void phi1(const Model<real>& M, const Graph<real>& G, Staged<real>* st) {
     constexpr int C = Sh::C;
     constexpr auto lg = lme_groups<Sh>();
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const int first = G.start[n];
     const int len = G.start[n+1] - first;
@@ -751,12 +805,14 @@ __global__ void __launch_bounds__(Sh::C, fwd_blocks<Sh>*4/sizeof(real)) k_Phi1(M
     static_for<groups<Sh>>([&](auto pg) { if (blockIdx.y == pg) phi1<Sh, H, pg>(M, G, st); });
 }
 
-template <class real> constexpr int phi1_chunk(int C) { return std::min(C, sizeof(real) == 4 ? 128 : 64); }
+// 64 edges at a time: with the 240 bytes of a staged edge in float, a block of 128 channels takes 15 KB of shared
+// memory, so that the blocks per SM of the launch bounds fit (128 edges, 30 KB, let one block in four out)
+template <class real> constexpr int phi1_chunk(int C) { return std::min(C, 64); }
 template <class Sh, bool H, int PG, class real>
 __device__ __forceinline__ void phi1_reverse(const Model<real>& M, const Graph<real>& G, StagedD<real>* st) {
     constexpr int C = Sh::C;
     constexpr int CH = phi1_chunk<real>(C);
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const int first = G.start[n];
     const int len = G.start[n+1] - first;
@@ -802,7 +858,7 @@ __global__ void __launch_bounds__(Sh::C, rev_blocks<Sh>*4/sizeof(real)) k_Phi1_r
 template <class Sh, class real> __global__ void __launch_bounds__(Sh::CN) k_readouts(Model<real> M, Graph<real> G) {
     constexpr int C = Sh::CN;
     __shared__ real part[17][C/32], gz[16];
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const int t = G.elem[n];
     const int lane = k & 31;
@@ -861,7 +917,7 @@ __device__ __forceinline__ void gate_inputs(const Model<real>& M, const Graph<re
 template <class Sh, int LAYER, class real>
 __global__ void __launch_bounds__(Sh::CN) k_gate(Model<real> M, Graph<real> G) {
     constexpr int C = Sh::CN;
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     real a[num_lm + 3], b[num_lm + 3];
     gate_inputs<Sh, LAYER>(M, G, n, k, 1/(LAYER ? G.s1[n] : G.s0[n]), a, b);
@@ -880,7 +936,7 @@ template <class Sh, int LAYER, class real>
 __global__ void __launch_bounds__(Sh::CN) k_gate_reverse(Model<real> M, Graph<real> G) {
     constexpr int C = Sh::CN;
     __shared__ real part[C/32];
-    const int n = blockIdx.x;
+    const int n = G.n0 + blockIdx.x;
     const int k = threadIdx.x;
     const real inv = 1/(LAYER ? G.s1[n] : G.s0[n]);
     real a[num_lm + 3], b[num_lm + 3], ba[num_lm + 3];
@@ -921,8 +977,8 @@ __global__ void __launch_bounds__(Sh::CN) k_gate_reverse(Model<real> M, Graph<re
     }
 }
 template <class Sh, class real> __global__ void k_h1_bias(Model<real> M, Graph<real> G) {
-    const long i = (long)blockIdx.x*blockDim.x + threadIdx.x;
-    if (i < (long)G.N*Sh::C) G.H1[i] += M.H1_bias[(long)G.elem[i/Sh::C]*Sh::C + i%Sh::C];
+    const long i = (long)G.n0*Sh::C + (long)blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < (long)G.n1*Sh::C) G.H1[i] += M.H1_bias[(long)G.elem[i/Sh::C]*Sh::C + i%Sh::C];
 }
 
 template <class real> __global__ void k_outputs(Graph<real> G, double* eatom, double* out) {
@@ -1005,6 +1061,16 @@ __device__ __forceinline__ void split(float2 v, float scale, uint32_t& hi, uint3
     hi = *reinterpret_cast<const uint32_t*>(&h);
     lo = *reinterpret_cast<const uint32_t*>(&l);
 }
+// the power of two that takes the largest of m and the m of the three other lanes of the quad, the 16 numbers of
+// a row in a step of k, to [2^12, 2^13) (1 for 0), and its inverse
+__device__ __forceinline__ void row_scale(float m, float& scale, float& unscale) {
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+    int s = 0;
+    if (m > 0) s = min(max(139 - int((__float_as_uint(m) >> 23) & 0xff), -100), 100);
+    scale = __int_as_float((127 + s) << 23);
+    unscale = __int_as_float((127 - s) << 23);
+}
 __device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -1015,18 +1081,24 @@ __device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t*
 
 constexpr int SA = 24;
 constexpr int SB = 24;
-template <int BM, int BN> constexpr int gemm_smem = 3*(sizeof(float)*BM*SA + 2*sizeof(__half)*BN*SB);
+template <int BM, int BN, int ST = 3> constexpr int gemm_smem = ST*(sizeof(float)*BM*SA + 2*sizeof(__half)*BN*SB);
 
-template <int BM, int BN, int WM, int WN>
+// ROWS: the float evaluator's products, without amax: each row of A takes, in each step of k, its own power of two
+// for the split, which is undone on the step's sum, and the weights one for each column, undone at the end; so a
+// row's result depends on that row alone
+// ST: the steps of k in shared memory at a time, 3 (two loaded ahead) or 2 (one loaded ahead, for a device where
+// that lets two blocks share an SM and three steps would not); every product is the same either way
+template <int BM, int BN, int WM, int WN, bool ROWS = false, int ST = 3>
 __global__ void __launch_bounds__(32*WM*WN, 2) k_gemm(GemmBatch batch, const unsigned* amax) {
 #ifdef TENSOR_CORES
+    static_assert(ST == 2 or ST == 3, "k_gemm keeps two or three steps");
     constexpr int NT = 32*WM*WN;
     constexpr int TM = BM/WM/16;
     constexpr int TN = BN/WN/8;
     extern __shared__ __align__(16) unsigned char smem[];
     auto As = reinterpret_cast<float (*)[BM][SA]>(smem);
-    auto Bh = reinterpret_cast<__half (*)[BN][SB]>(smem + sizeof(float)*3*BM*SA);
-    auto Bl = reinterpret_cast<__half (*)[BN][SB]>(smem + sizeof(float)*3*BM*SA + sizeof(__half)*3*BN*SB);
+    auto Bh = reinterpret_cast<__half (*)[BN][SB]>(smem + sizeof(float)*ST*BM*SA);
+    auto Bl = reinterpret_cast<__half (*)[BN][SB]>(smem + sizeof(float)*ST*BM*SA + sizeof(__half)*ST*BN*SB);
     int gi = 0;
     while (gi + 1 < batch.n and batch.g[gi + 1].tile0 <= int(blockIdx.x)) ++gi;
     const GemmDesc<float> d = batch.g[gi];
@@ -1039,9 +1111,13 @@ __global__ void __launch_bounds__(32*WM*WN, 2) k_gemm(GemmBatch batch, const uns
     const int wn = warp%WN;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int shift = scale_shift(__uint_as_float(amax[d.slot]));
-    const float scale = ldexpf(1.f, shift);
-    const float unscale = ldexpf(1.f, -(shift + d.shift));
+    float scale = 1.f;
+    float unscale = 1.f;
+    if constexpr (not ROWS) {
+        const int shift = scale_shift(__uint_as_float(amax[d.slot]));
+        scale = ldexpf(1.f, shift);
+        unscale = ldexpf(1.f, -(shift + d.shift));
+    }
     float acc[TM][TN][4] = {};
     const int ktiles = d.K/16;
     auto load = [&](int st, int kt) {
@@ -1058,25 +1134,45 @@ __global__ void __launch_bounds__(32*WM*WN, 2) k_gemm(GemmBatch batch, const uns
         asm volatile("cp.async.commit_group;");
     };
     load(0, 0);
-    if (ktiles > 1)
-        load(1, 1);
-    else
-        asm volatile("cp.async.commit_group;");
-    for (int kt = 0; kt < ktiles; ++kt) {
-        asm volatile("cp.async.wait_group 1;");
-        __syncthreads();
-        if (kt + 2 < ktiles)
-            load((kt + 2)%3, kt + 2);
+    if constexpr (ST == 3) {
+        if (ktiles > 1)
+            load(1, 1);
         else
             asm volatile("cp.async.commit_group;");
-        const int st = kt%3;
+    }
+    for (int kt = 0; kt < ktiles; ++kt) {
+        if constexpr (ST == 3) {
+            asm volatile("cp.async.wait_group 1;");
+            __syncthreads();
+            if (kt + 2 < ktiles)
+                load((kt + 2)%3, kt + 2);
+            else
+                asm volatile("cp.async.commit_group;");
+        } else {
+            // step kt is in; the other stage was read in step kt - 1, which every thread has done
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            if (kt + 1 < ktiles) load((kt + 1)%2, kt + 1);
+        }
+        const int st = kt%ST;
         uint32_t ah[TM][4], al[TM][4], bh[TN][2], bl[TN][2];
+        float un[TM][2];
         for (int i = 0; i < TM; ++i) {
             const int r = wm*(BM/WM) + i*16 + gid;
-            split(*reinterpret_cast<const float2*>(&As[st][r][2*tig]), scale, ah[i][0], al[i][0]);
-            split(*reinterpret_cast<const float2*>(&As[st][r + 8][2*tig]), scale, ah[i][1], al[i][1]);
-            split(*reinterpret_cast<const float2*>(&As[st][r][2*tig + 8]), scale, ah[i][2], al[i][2]);
-            split(*reinterpret_cast<const float2*>(&As[st][r + 8][2*tig + 8]), scale, ah[i][3], al[i][3]);
+            const float2 x0 = *reinterpret_cast<const float2*>(&As[st][r][2*tig]);
+            const float2 x1 = *reinterpret_cast<const float2*>(&As[st][r + 8][2*tig]);
+            const float2 x2 = *reinterpret_cast<const float2*>(&As[st][r][2*tig + 8]);
+            const float2 x3 = *reinterpret_cast<const float2*>(&As[st][r + 8][2*tig + 8]);
+            float s0 = scale;
+            float s1 = scale;
+            if constexpr (ROWS) {
+                row_scale(fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x2.x), fabsf(x2.y))), s0, un[i][0]);
+                row_scale(fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x3.x), fabsf(x3.y))), s1, un[i][1]);
+            }
+            split(x0, s0, ah[i][0], al[i][0]);
+            split(x1, s1, ah[i][1], al[i][1]);
+            split(x2, s0, ah[i][2], al[i][2]);
+            split(x3, s1, ah[i][3], al[i][3]);
         }
         for (int j = 0; j < TN; ++j) {
             const int n = wn*(BN/WN) + j*8 + gid;
@@ -1091,7 +1187,13 @@ __global__ void __launch_bounds__(32*WM*WN, 2) k_gemm(GemmBatch batch, const uns
                 mma(part, al[i], bh[j]);
                 mma(part, ah[i], bl[j]);
                 mma(part, ah[i], bh[j]);
-                for (int q = 0; q < 4; ++q) acc[i][j][q] += part[q];
+                if constexpr (ROWS) {
+                    acc[i][j][0] = fmaf(part[0], un[i][0], acc[i][j][0]);
+                    acc[i][j][1] = fmaf(part[1], un[i][0], acc[i][j][1]);
+                    acc[i][j][2] = fmaf(part[2], un[i][1], acc[i][j][2]);
+                    acc[i][j][3] = fmaf(part[3], un[i][1], acc[i][j][3]);
+                } else
+                    for (int q = 0; q < 4; ++q) acc[i][j][q] += part[q];
             }
     }
     asm volatile("cp.async.wait_group 0;");
@@ -1099,24 +1201,97 @@ __global__ void __launch_bounds__(32*WM*WN, 2) k_gemm(GemmBatch batch, const uns
         for (int j = 0; j < TN; ++j) {
             const int r = m0 + wm*(BM/WM) + i*16 + gid;
             const int c = n0 + wn*(BN/WN) + j*8 + 2*tig;
+            float u0 = unscale;
+            float u1 = unscale;
+            if constexpr (ROWS) {
+                u0 = d.us[c];
+                u1 = d.us[c + 1];
+            }
             if (r < d.M)
-                *reinterpret_cast<float2*>(d.C + (size_t)r*d.ldc + c) = make_float2(acc[i][j][0]*unscale,
-                        acc[i][j][1]*unscale);
+                *reinterpret_cast<float2*>(d.C + (size_t)r*d.ldc + c) = make_float2(acc[i][j][0]*u0,
+                        acc[i][j][1]*u1);
             if (r + 8 < d.M)
-                *reinterpret_cast<float2*>(d.C + (size_t)(r + 8)*d.ldc + c) = make_float2(acc[i][j][2]*unscale,
-                        acc[i][j][3]*unscale);
+                *reinterpret_cast<float2*>(d.C + (size_t)(r + 8)*d.ldc + c) = make_float2(acc[i][j][2]*u0,
+                        acc[i][j][3]*u1);
         }
 #endif
 }
 
-template <int BM, int BN, int WM, int WN> void gemm_batch(GemmBatch b, const unsigned* amax, cudaStream_t s) {
+template <int BM, int BN, int WM, int WN, bool ROWS = false, int ST = 3>
+void gemm_batch(GemmBatch b, const unsigned* amax, cudaStream_t s) {
     int tiles = 0;
     for (int i = 0; i < b.n; ++i) {
         b.g[i].tile0 = tiles;
         tiles += (b.g[i].M + BM - 1)/BM*(b.g[i].N/BN);
     }
     if (not tiles) return;
-    k_gemm<BM, BN, WM, WN><<<tiles, 32*WM*WN, gemm_smem<BM, BN>, s>>>(b, amax);
+    k_gemm<BM, BN, WM, WN, ROWS, ST><<<tiles, 32*WM*WN, gemm_smem<BM, BN, ST>, s>>>(b, amax);
+}
+
+// the tiles of row_batches that are launched with two steps of k in shared memory (see two_stage_tiles)
+constexpr unsigned TWO_128 = 1, TWO_64 = 2, TWO_112 = 4, TWO_96 = 8;
+template <int BM, int BN, int WM, int WN>
+void row_batch(GemmBatch b, bool two, cudaStream_t s) {
+    if (two) gemm_batch<BM, BN, WM, WN, true, 2>(b, nullptr, s);
+    else gemm_batch<BM, BN, WM, WN, true>(b, nullptr, s);
+}
+
+// the products of the float evaluator on tensor cores (k_gemm with ROWS), in batches of 32, with the tiles of
+// "float32-mixed"; two has the tiles that take two steps of k at a time
+void row_batches(const std::vector<GemmDesc<float>>& queue, int num_sms, cudaStream_t stream, unsigned two = 0)
+{
+    for (size_t i0 = 0; i0 < queue.size(); i0 += 32) {
+        GemmBatch b{};
+        bool n128 = true;
+        bool n64 = true;
+        bool n112 = true;
+        bool n96 = true;
+        long big = 0;
+        for (size_t i = i0; i < std::min(queue.size(), i0 + 32); ++i) {
+            b.g[b.n++] = queue[i];
+            n128 = n128 and queue[i].N%128 == 0;
+            n64 = n64 and queue[i].N%64 == 0;
+            n112 = n112 and queue[i].N%112 == 0;
+            n96 = n96 and queue[i].N%96 == 0;
+            big += (queue[i].M + 127)/128*(queue[i].N/32);
+        }
+        if (big < num_sms) gemm_batch<32, 32, 1, 1, true>(b, nullptr, stream);
+        else if (n128) row_batch<128, 128, 4, 2>(b, two & TWO_128, stream);
+        else if (n64) row_batch<128, 64, 4, 2>(b, two & TWO_64, stream);
+        else if (n112 and big >= 8*num_sms) row_batch<128, 112, 4, 2>(b, two & TWO_112, stream);
+        else if (n96 and big >= 8*num_sms) row_batch<128, 96, 4, 2>(b, two & TWO_96, stream);
+        else gemm_batch<128, 32, 4, 1, true>(b, nullptr, stream);
+    }
+}
+
+// The tiles of row_batches for which two steps of k in shared memory let two blocks share an SM of this device and
+// three steps would let only one (an SM of 100 KB, as sm_86 and sm_89 have): k_gemm asks for two blocks per SM, and
+// one block of eight warps leaves the tensor cores idle at each step's barrier. Their attributes are set here.
+template <int BM, int BN>
+unsigned two_stage_tile(int per_sm, int reserved, unsigned bit)
+{
+    const bool two = 2*(gemm_smem<BM, BN> + reserved) > per_sm and 2*(gemm_smem<BM, BN, 2> + reserved) <= per_sm;
+    if (not two) return 0;
+    if (cudaFuncSetAttribute(k_gemm<BM, BN, 4, 2, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             gemm_smem<BM, BN, 2>) != cudaSuccess
+        or cudaFuncSetAttribute(k_gemm<BM, BN, 4, 2, true, 2>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                int(cudaSharedmemCarveoutMaxShared)) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return bit;
+}
+unsigned two_stage_tiles(int device)
+{
+    int per_sm = 0;
+    int reserved = 0;
+    if (cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device) != cudaSuccess
+        or cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return two_stage_tile<128, 128>(per_sm, reserved, TWO_128) | two_stage_tile<128, 64>(per_sm, reserved, TWO_64)
+           | two_stage_tile<128, 112>(per_sm, reserved, TWO_112) | two_stage_tile<128, 96>(per_sm, reserved, TWO_96);
 }
 
 template <int BM, int BN> __global__ void __launch_bounds__(BM*BN/16) k_sgemm(GemmBatch batch) {
@@ -1214,7 +1389,8 @@ void spline(const std::vector<double>& v, const std::vector<double>& d, double h
 }  // namespace
 
 template <class Precision, bool mixed>
-MACEFoundationCuda<Precision, mixed>::MACEFoundationCuda(const std::string& filename, const std::string& prefix)
+MACEFoundationCuda<Precision, mixed>::MACEFoundationCuda(const std::string& filename, const std::string& prefix,
+                                                         bool compact) : keep_compact(compact)
 {
     load(filename, prefix);
 }
@@ -1240,6 +1416,7 @@ Model<Precision> MACEFoundationCuda<Precision, mixed>::model() const
     M.basis = basis;
     M.R1 = R1;
     M.R1h = R1h;
+    M.R1h_scale = 1;
     M.amax = amax;
     M.A0_splines = A0_splines;
     M.A1_splines = A1_splines;
@@ -1262,12 +1439,69 @@ Model<Precision> MACEFoundationCuda<Precision, mixed>::model() const
 }
 
 template <class Precision, bool mixed>
+Model<Precision> MACEFoundationCuda<Precision, mixed>::compact_model() const
+{
+    Model<Precision> M = model();
+    if (R1ch.p) {
+        M.R1 = R1c;
+        M.R1h = R1ch;
+        M.R1h_scale = R1c_scale;
+    }
+    return M;
+}
+
+// R1c and R1ch from the B blocks of F functions of table, each with four coefficients: c2 and c3 are multiplied by
+// the power of two that takes the largest of them to [2^12, 2^13) before they are rounded to half, so that small
+// ones keep their bits; R1ch stays empty where that cannot be done (no memory, or a table out of range)
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::compact_table(const std::vector<Precision>& table, long F, long B)
+{
+    if constexpr (std::is_same_v<Precision, float>) {
+        float m = 0;
+        bool finite = true;
+        for (long b = 0; b < B; ++b)
+            for (long k = 0; k < 4*F; ++k) {
+                const float c = table[b*4*F + k];
+                finite = finite and std::isfinite(c);
+                if (k >= 2*F) m = std::max(m, std::abs(c));
+            }
+        if (not finite or not (m > 0)) return;
+        const int s = scale_shift(m);
+        if (s < -40 or s > 40) return;
+        std::vector<float> c01(B*2*F);
+        std::vector<__half2> c23(B*F);
+        for (long b = 0; b < B; ++b)
+            for (long f = 0; f < F; ++f) {
+                const float* c = table.data() + b*4*F + f;
+                c01[b*2*F + f] = c[0];
+                c01[(b*2 + 1)*F + f] = c[F];
+                c23[b*F + f] = __floats2half2_rn(std::ldexp(c[2*F], s), std::ldexp(c[3*F], s));
+            }
+        try {
+            R1c.upload(c01, 0);
+            R1ch.upload(c23, 0);
+            R1c_scale = std::ldexp(1.f, -s);
+        } catch (const std::runtime_error&) {
+            cudaFree(R1ch.p);
+            R1ch.p = nullptr;
+            R1ch.n = 0;
+            cudaFree(R1c.p);
+            R1c.p = nullptr;
+            R1c.n = 0;
+        }
+    }
+}
+
+template <class Precision, bool mixed>
 Graph<Precision> MACEFoundationCuda<Precision, mixed>::graph() const
 {
-    return {N, NR, atom_of_node, elem, row_of_atom, elem_all, count, start, seg, geometry, neigh_indices,
+    Graph<Precision> G{N, NR, atom_of_node, elem, row_of_atom, elem_all, count, start, seg, geometry, neigh_indices,
             row_pair, edge_forces,
             Phi0, A0, M0, H1, Phi1, A1, H1_adj, A1_adj, dPhi1, M0_adj, A0_adj, Phi0_adj,
             s0, s1, dot0, dot1, node_energies, err, X0, X1, Tg, T_adj, X_adj, B1, B1_adj, M0s_adj, M1, M1_adj};
+    G.n0 = 0;
+    G.n1 = N;
+    return G;
 }
 
 template <class Precision, bool mixed>
@@ -1330,16 +1564,26 @@ void MACEFoundationCuda<Precision, mixed>::compute_first_layer(
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
     const int T = num_elements;
+    // the nodes G.n0 .. G.n1 - 1, all N of them unless the caller takes them in ranges: in the rows of a degree l
+    // they are the rows from N l^2 + n0 (2l+1) on
+    const int n0 = G.n0;
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
+    auto at = [&](int l) { return (long)N*l*l + (long)n0*(2*l+1); };
+    auto at_r = [&](int l) { return (long)NR*l*l + (long)n0*(2*l+1); };
     if (M.amax) CHECK(cudaMemsetAsync(amax, 0, 12*sizeof(unsigned), stream));
 
     // A0
     // \Phi^{(0)}_{i,lm,bn} = \sum_{j:a_j=b} \beta_{a_ib,n}(r_{ij}) Y_{lm}(\hat{\mathbf{r}}_{ij})
     // A^{(0)}_{i,klm} = \sum_{bn} Q_{a_il,k,bn} \Phi^{(0)}_{i,lm,bn},  \sum_n Q_{al,k,bn} \beta_{ab,n}(r) = \sum_{k'} w_{akl,k'} R^{(0)}_{ab,k'l}(r) H^{(0)}_{b,k'}
-    if (NB == 64) k_Phi0<64><<<dim3(blocks(N, 2), T), 64, 0, stream>>>(M, G);
-    else if (NB == 96) k_Phi0<96><<<dim3(blocks(N, 3), T), 96, 0, stream>>>(M, G);
-    else k_Phi0<32><<<dim3(N, T), 32, 0, stream>>>(M, G);
+    if (NB == 64) k_Phi0<64><<<dim3(blocks(nn, 2), T), 64, 0, stream>>>(M, G);
+    else if (NB == 96) k_Phi0<96><<<dim3(blocks(nn, 3), T), 96, 0, stream>>>(M, G);
+    else k_Phi0<32><<<dim3(nn, T), 32, 0, stream>>>(M, G);
     for (int l = 0; l < 4; ++l)
-        for (const auto& [b, e, t] : segments) {
+        for (const auto& [b0, e0, t] : segments) {
+            const int b = std::max(b0, n0);
+            const int e = std::min(e0, G.n1);
+            if (e <= b) continue;
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
             gemm(false, (e - b)*(2*l+1), Sh::width(l), K0, G.Phi0 + r0*K0, K0, Q, q_off<Sh>(t, l, K0),
                  G.A0 + a_off<Sh>(l, r0, N), Sh::width(l), 0);
@@ -1350,23 +1594,22 @@ void MACEFoundationCuda<Precision, mixed>::compute_first_layer(
     // G_{i,klm} = \tilde{A}^{(0)}_{i,klm} + \delta_{l0} r_{a_i,k},  T_{i,k00} = G_{i,k00} \sigma(G_{i,k00}),  T_{i,klm} = G_{i,klm} \sigma(G_{i,(lC_N+k)00}) (l > 0)
     // X^{(0)}_{i,klm} = \sum_{k'} w_{l,kk'} T_{i,k'lm}
     if constexpr (Sh::gated) {
-        k_gate<Sh, 0><<<N, CN, 0, stream>>>(M, G);
+        k_gate<Sh, 0><<<nn, CN, 0, stream>>>(M, G);
         for (int l = 0; l < 4; ++l)
-            gemm(false, N*(2*l+1), CN, CN, G.Tg + (long)N*l*l*CN, CN, linear_2_0, (long)l*CN*CN,
-                 G.X0 + (long)N*l*l*CN, CN, 6);
+            gemm(false, nn*(2*l+1), CN, CN, G.Tg + at(l)*CN, CN, linear_2_0, (long)l*CN*CN, G.X0 + at(l)*CN, CN, 6);
         products();
     }
 
     // M0
     // M^{(0)}_{i,klm} = \sum_{\nu\mathbf{l}'\mathbf{m}'} w_{a_iklm,\nu\mathbf{l}'\mathbf{m}'} \prod_{\xi=1}^{\nu} \tilde{A}^{(0)}_{i,kl'_\xi m'_\xi},  X^{(0)} for \tilde{A}^{(0)} if gated
-    k_M<Sh, 0><<<N, CN, 0, stream>>>(M, G);
+    k_M<Sh, 0><<<nn, CN, 0, stream>>>(M, G);
 
     // H1
     // H^{(1)}_{i,klm} = \sum_{k'} w_{kl,k'} M^{(0)}_{i,k'lm} + \delta_{l0} b^{(1)}_{a_i,k}
     for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(false, N*(2*L+1), C, CN, G.M0 + (long)N*L*L*CN, CN, H1_weights, (long)L*CN*C, G.H1 + (long)NR*L*L*C, C, 1);
+        gemm(false, nn*(2*L+1), C, CN, G.M0 + at(L)*CN, CN, H1_weights, (long)L*CN*C, G.H1 + at_r(L)*C, C, 1);
     products();
-    if (M.H1_bias) k_h1_bias<Sh><<<blocks((long)N*C, 256), 256, 0, stream>>>(M, G);
+    if (M.H1_bias) k_h1_bias<Sh><<<blocks((long)nn*C, 256), 256, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
@@ -1376,24 +1619,32 @@ void MACEFoundationCuda<Precision, mixed>::compute_second_layer(
 {
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
+    // the nodes G.n0 .. G.n1 - 1, as in compute_first_layer
+    const int n0 = G.n0;
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
+    auto at = [&](int l) { return (long)N*l*l + (long)n0*(2*l+1); };
+    auto at_r = [&](int l) { return (long)NR*l*l + (long)n0*(2*l+1); };
 
     // A1 scaling
     // s^{(1)}_i = 1 + \sum_j \rho^{(1)}_{a_ia_j}(r_{ij}),  \tilde{A}^{(1)}_{i,klm} = A^{(1)}_{i,klm} / s^{(1)}_i
-    k_scale1<<<blocks(N, WARPS), 32*WARPS, 0, stream>>>(M, G);
+    k_scale1<<<blocks(nn, WARPS), 32*WARPS, 0, stream>>>(M, G);
 
     // Phi1
     // \Phi^{(1)}_{i,klm\eta} = \sum_j \sum_{l_1m_1l_2m_2} C^{lm\eta}_{l_1m_1l_2m_2} R^{(1)}_{a_ia_j,kl\eta l_1l_2}(r_{ij}) Y_{l_1m_1}(\hat{\mathbf{r}}_{ij}) H^{(1)}_{j,kl_2m_2}
+    // (the split by edges is that of all N nodes; a caller takes the nodes in ranges only where it is 1)
     const int split = std::clamp(16*num_sms/std::max(N*groups<Sh>, 1), 1, 4);
     if (split > 1) CHECK(cudaMemsetAsync(G.Phi1, 0, (size_t)N*Sh::num_lme*C*sizeof(Precision), stream));
-    if (M.R1h) k_Phi1<Sh, true><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
-    else k_Phi1<Sh, false><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
+    if (M.R1h) k_Phi1<Sh, true><<<dim3(nn, groups<Sh>, split), C, 0, stream>>>(M, G);
+    else k_Phi1<Sh, false><<<dim3(nn, groups<Sh>, split), C, 0, stream>>>(M, G);
 
     // A1
     // A^{(1)}_{i,klm} = \sum_{k'\eta'} w_{kl,k'\eta'} \Phi^{(1)}_{i,k'lm\eta'}
     for (int l = 0; l < 4; ++l)
-        gemm(false, N*(2*l+1), Sh::width(l), Sh::num_e(l)*C, G.Phi1 + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C,
+        gemm(false, nn*(2*l+1), Sh::width(l), Sh::num_e(l)*C,
+             G.Phi1 + ((long)N*Sh::lme_offset(l) + (long)n0*(2*l+1)*Sh::num_e(l))*C, Sh::num_e(l)*C,
              A1_weights, A1_weights_offset[l],
-             G.A1 + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l), 2);
+             G.A1 + a_off<Sh>(l, at(l), N), Sh::width(l), 2);
     if constexpr (not Sh::gated) products();
 
     // gate
@@ -1404,19 +1655,18 @@ void MACEFoundationCuda<Precision, mixed>::compute_second_layer(
             k_amax<<<std::min(432, blocks((long)N*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, G.H1,
                     (long)NR*Sh::num_LM*C, 8);
         for (int L = 0; L <= Sh::L_max; ++L)
-            gemm(false, N*(2*L+1), Sh::width(L), C, G.H1 + (long)NR*L*L*C, C, residual_1_weights, r_off<Sh>(L),
-                 G.B1 + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L), 8);
+            gemm(false, nn*(2*L+1), Sh::width(L), C, G.H1 + at_r(L)*C, C, residual_1_weights, r_off<Sh>(L),
+                 G.B1 + a_off<Sh>(L, at(L), N), Sh::width(L), 8);
         products();
-        k_gate<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+        k_gate<Sh, 1><<<nn, CN, 0, stream>>>(M, G);
         for (int l = 0; l < 4; ++l)
-            gemm(false, N*(2*l+1), CN, CN, G.Tg + (long)N*l*l*CN, CN, linear_2_1, (long)l*CN*CN,
-                 G.X1 + (long)N*l*l*CN, CN, 7);
+            gemm(false, nn*(2*l+1), CN, CN, G.Tg + at(l)*CN, CN, linear_2_1, (long)l*CN*CN, G.X1 + at(l)*CN, CN, 7);
         products();
     }
 
     // M1
     // M^{(1)}_{i,k} = \sum_{\nu\mathbf{l}'\mathbf{m}'} w_{a_ik,\nu\mathbf{l}'\mathbf{m}'} \prod_{\xi=1}^{\nu} \tilde{A}^{(1)}_{i,kl'_\xi m'_\xi},  X^{(1)} for \tilde{A}^{(1)} if gated
-    k_M<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+    k_M<Sh, 1><<<nn, CN, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
@@ -1427,7 +1677,9 @@ void MACEFoundationCuda<Precision, mixed>::compute_readouts(
     // ZBL
     // E_i += \frac{1}{2} \sum_j V^{\mathrm{ZBL}}_{Z_iZ_j}(r_{ij})
     // \mathbf{F}_{ij} -= \frac{1}{2} \partial_r V^{\mathrm{ZBL}}_{Z_iZ_j}(r_{ij}) \hat{\mathbf{r}}_{ij}
-    k_zbl<<<blocks(N, WARPS), 32*WARPS, 0, stream>>>(M, G);
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
+    k_zbl<<<blocks(nn, WARPS), 32*WARPS, 0, stream>>>(M, G);
 
     // H2
     // H^{(2)}_{i,k} = \sum_{k'} w_{k,k'} M^{(1)}_{i,k'} + \sum_{k'} w_{a_ik,k'} M^{(0)}_{i,k'00} + b^{(2)}_{a_i,k}
@@ -1437,22 +1689,33 @@ void MACEFoundationCuda<Precision, mixed>::compute_readouts(
     // \bar{M}^{(0)}_{i,k00} = w_k,  \bar{z}_{i,h} = w_h c\, \sigma(z_{i,h}) (1 + z_{i,h} (1 - \sigma(z_{i,h})))
     // H2
     // \bar{M}^{(1)}_{i,k} = \sum_h u_{h,k} \bar{z}_{i,h},  \bar{M}^{(0)}_{i,k00} += \sum_h u_{a_ih,k} \bar{z}_{i,h}
-    k_readouts<Sh><<<N, Sh::CN, 0, stream>>>(M, G);
+    k_readouts<Sh><<<nn, Sh::CN, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
 template <class Sh>
 void MACEFoundationCuda<Precision, mixed>::reverse_second_layer(
-    const Model<Precision>& M, const Graph<Precision>& G)
+    const Model<Precision>& M, const Graph<Precision>& G, bool edges)
 {
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
+    // the nodes G.n0 .. G.n1 - 1, as in compute_first_layer
+    const int n0 = G.n0;
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
+    auto at = [&](int l) { return (long)N*l*l + (long)n0*(2*l+1); };
+    auto at_r = [&](int l) { return (long)NR*l*l + (long)n0*(2*l+1); };
     // M1
     // \bar{\tilde{A}}^{(1)}_{i,klm} = \bar{M}^{(1)}_{i,k} \partial M^{(1)}_{i,k} / \partial \tilde{A}^{(1)}_{i,klm},  \bar{X}^{(1)} for \bar{\tilde{A}}^{(1)} if gated
     // \bar{A}^{(1)}_{i,klm} = \bar{\tilde{A}}^{(1)}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{\tilde{A}}^{(1)}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i
-    k_M_reverse<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+    k_M_reverse<Sh, 1><<<nn, CN, 0, stream>>>(M, G);
 
-    CHECK(cudaMemsetAsync(G.H1_adj, 0, (size_t)NR*Sh::num_LM*C*sizeof(Precision), stream));
+    // all rows, or those of the range, which the edges of every range add to only once every range is here
+    if (n0 == 0 and G.n1 == N)
+        CHECK(cudaMemsetAsync(G.H1_adj, 0, (size_t)NR*Sh::num_LM*C*sizeof(Precision), stream));
+    else
+        for (int L = 0; L <= Sh::L_max; ++L)
+            CHECK(cudaMemsetAsync(G.H1_adj + at_r(L)*C, 0, (size_t)nn*(2*L+1)*C*sizeof(Precision), stream));
 
     // gate
     // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(1)}_{i,klm},  \bar{G}_{i,k00} = \bar{T}_{i,k00} \sigma(G_{i,k00}) (1 + G_{i,k00} (1 - \sigma(G_{i,k00})))
@@ -1460,29 +1723,39 @@ void MACEFoundationCuda<Precision, mixed>::reverse_second_layer(
     // \bar{A}^{(1)}_{i,klm} = \bar{G}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i,  \bar{H}^{(1)}_{i,k'lm} = \sum_k w_{kl,k'} \bar{G}_{i,klm}
     if constexpr (Sh::gated) {
         for (int l = 0; l < 4; ++l)
-            gemm(true, N*(2*l+1), CN, CN, G.X_adj + (long)N*l*l*CN, CN, linear_2_1, (long)l*CN*CN,
-                 G.T_adj + (long)N*l*l*CN, CN, 9);
+            gemm(true, nn*(2*l+1), CN, CN, G.X_adj + at(l)*CN, CN, linear_2_1, (long)l*CN*CN, G.T_adj + at(l)*CN, CN, 9);
         products();
-        k_gate_reverse<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+        k_gate_reverse<Sh, 1><<<nn, CN, 0, stream>>>(M, G);
         for (int L = 0; L <= Sh::L_max; ++L)
-            gemm(true, N*(2*L+1), C, Sh::width(L), G.B1_adj + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L),
-                 residual_1_weights, r_off<Sh>(L), G.H1_adj + (long)NR*L*L*C, C, 11);
+            gemm(true, nn*(2*L+1), C, Sh::width(L), G.B1_adj + a_off<Sh>(L, at(L), N), Sh::width(L),
+                 residual_1_weights, r_off<Sh>(L), G.H1_adj + at_r(L)*C, C, 11);
     }
 
     // A1
     // \bar{\Phi}^{(1)}_{i,k'lm\eta'} = \sum_k w_{kl,k'\eta'} \bar{A}^{(1)}_{i,klm}
     for (int l = 0; l < 4; ++l)
-        gemm(true, N*(2*l+1), Sh::num_e(l)*C, Sh::width(l), G.A1_adj + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l),
+        gemm(true, nn*(2*l+1), Sh::num_e(l)*C, Sh::width(l), G.A1_adj + a_off<Sh>(l, at(l), N), Sh::width(l),
              A1_weights, A1_weights_offset[l],
-             G.dPhi1 + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C, 3);
+             G.dPhi1 + ((long)N*Sh::lme_offset(l) + (long)n0*(2*l+1)*Sh::num_e(l))*C, Sh::num_e(l)*C, 3);
     products();
 
+    if (edges) reverse_second_layer_edges<Sh>(M, G);
+}
+
+template <class Precision, bool mixed>
+template <class Sh>
+void MACEFoundationCuda<Precision, mixed>::reverse_second_layer_edges(
+    const Model<Precision>& M, const Graph<Precision>& G)
+{
+    constexpr int C = Sh::C;
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
     // Phi1
     // \bar{H}^{(1)}_{j,kl_2m_2} = \sum_i \sum_{lm\eta l_1m_1} C^{lm\eta}_{l_1m_1l_2m_2} R^{(1)}_{a_ia_j,kl\eta l_1l_2}(r_{ij}) Y_{l_1m_1}(\hat{\mathbf{r}}_{ij}) \bar{\Phi}^{(1)}_{i,klm\eta}
     // \mathbf{F}_{ij} -= \sum_{klm\eta l_1m_1l_2m_2} C^{lm\eta}_{l_1m_1l_2m_2} \nabla_{\mathbf{r}_{ij}}[R^{(1)}_{a_ia_j,kl\eta l_1l_2}(r_{ij}) Y_{l_1m_1}(\hat{\mathbf{r}}_{ij})] H^{(1)}_{j,kl_2m_2} \bar{\Phi}^{(1)}_{i,klm\eta}
     const int split = std::clamp(16*num_sms/std::max(N*groups<Sh>, 1), 1, 4);
-    if (M.R1h) k_Phi1_reverse<Sh, true><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
-    else k_Phi1_reverse<Sh, false><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
+    if (M.R1h) k_Phi1_reverse<Sh, true><<<dim3(nn, groups<Sh>, split), C, 0, stream>>>(M, G);
+    else k_Phi1_reverse<Sh, false><<<dim3(nn, groups<Sh>, split), C, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
@@ -1493,6 +1766,12 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
     const int T = num_elements;
+    // the nodes G.n0 .. G.n1 - 1, as in compute_first_layer
+    const int n0 = G.n0;
+    const int nn = G.n1 - G.n0;
+    if (nn <= 0) return;
+    auto at = [&](int l) { return (long)N*l*l + (long)n0*(2*l+1); };
+    auto at_r = [&](int l) { return (long)NR*l*l + (long)n0*(2*l+1); };
 
     // H1
     // \bar{M}^{(0)}_{i,k'lm} += \sum_k w_{kl,k'} \bar{H}^{(1)}_{i,klm}
@@ -1500,39 +1779,40 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
         k_amax<<<std::min(432, blocks((long)NR*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, G.H1_adj,
                 (long)NR*Sh::num_LM*C, 4);
     for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(true, N*(2*L+1), CN, C, G.H1_adj + (long)NR*L*L*C, C, H1_weights, (long)L*CN*C,
-             G.M0_adj + (long)N*L*L*CN, CN, 4);
+        gemm(true, nn*(2*L+1), CN, C, G.H1_adj + at_r(L)*C, C, H1_weights, (long)L*CN*C, G.M0_adj + at(L)*CN, CN, 4);
     products();
 
     // M0
     // \bar{\tilde{A}}^{(0)}_{i,klm} = \sum_{l'm'} \bar{M}^{(0)}_{i,kl'm'} \partial M^{(0)}_{i,kl'm'} / \partial \tilde{A}^{(0)}_{i,klm},  \bar{X}^{(0)} for \bar{\tilde{A}}^{(0)} if gated
     // \bar{A}^{(0)}_{i,klm} = \bar{\tilde{A}}^{(0)}_{i,klm} / s^{(0)}_i,  d^{(0)}_i = \sum_{klm} \bar{\tilde{A}}^{(0)}_{i,klm} \tilde{A}^{(0)}_{i,klm} / s^{(0)}_i
-    k_M_reverse<Sh, 0><<<N, CN, 0, stream>>>(M, G);
+    k_M_reverse<Sh, 0><<<nn, CN, 0, stream>>>(M, G);
 
     // gate
     // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(0)}_{i,klm},  \bar{G} as in reverse_second_layer
     // \bar{A}^{(0)}_{i,klm} = \bar{G}_{i,klm} / s^{(0)}_i,  d^{(0)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(0)}_{i,klm} / s^{(0)}_i
     if constexpr (Sh::gated) {
         for (int l = 0; l < 4; ++l)
-            gemm(true, N*(2*l+1), CN, CN, G.X_adj + (long)N*l*l*CN, CN, linear_2_0, (long)l*CN*CN,
-                 G.T_adj + (long)N*l*l*CN, CN, 10);
+            gemm(true, nn*(2*l+1), CN, CN, G.X_adj + at(l)*CN, CN, linear_2_0, (long)l*CN*CN, G.T_adj + at(l)*CN, CN, 10);
         products();
-        k_gate_reverse<Sh, 0><<<N, CN, 0, stream>>>(M, G);
+        k_gate_reverse<Sh, 0><<<nn, CN, 0, stream>>>(M, G);
     }
 
     // A0
     // \bar{\Phi}^{(0)}_{i,lm,bn} = \sum_k Q_{a_il,k,bn} \bar{A}^{(0)}_{i,klm}
     // \mathbf{F}_{ij} -= \sum_{lmn} \nabla_{\mathbf{r}_{ij}}[\beta_{a_ia_j,n}(r_{ij}) Y_{lm}(\hat{\mathbf{r}}_{ij})] \bar{\Phi}^{(0)}_{i,lm,a_jn}
     for (int l = 0; l < 4; ++l)
-        for (const auto& [b, e, t] : segments) {
+        for (const auto& [b0, e0, t] : segments) {
+            const int b = std::max(b0, n0);
+            const int e = std::min(e0, G.n1);
+            if (e <= b) continue;
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
             gemm(true, (e - b)*(2*l+1), K0, Sh::width(l), G.A0_adj + a_off<Sh>(l, r0, N), Sh::width(l), Q,
                  q_off<Sh>(t, l, K0), G.Phi0_adj + r0*K0, K0, 5);
         }
     products();
-    if (NB == 64) k_Phi0_reverse<64><<<dim3(N, T), 128, 0, stream>>>(M, G);
-    else if (NB == 96) k_Phi0_reverse<96><<<dim3(N, T), 192, 0, stream>>>(M, G);
-    else k_Phi0_reverse<32><<<dim3(N, T), 64, 0, stream>>>(M, G);
+    if (NB == 64) k_Phi0_reverse<64><<<dim3(nn, T), 128, 0, stream>>>(M, G);
+    else if (NB == 96) k_Phi0_reverse<96><<<dim3(nn, T), 192, 0, stream>>>(M, G);
+    else k_Phi0_reverse<32><<<dim3(nn, T), 64, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
@@ -1542,7 +1822,8 @@ void MACEFoundationCuda<Precision, mixed>::gemm(
 {
     if (m > 0)
         queue.push_back({a, (trans ? W.tw : W.w) + offset, W.w + offset, (trans ? W.hi : W.thi) + offset,
-                         (trans ? W.lo : W.tlo) + offset, c, m, n, k, lda, ldc, 0, W.shift, slot, trans});
+                         (trans ? W.lo : W.tlo) + offset, c, m, n, k, lda, ldc, 0, W.shift, slot, trans,
+                         W.unscale(trans, offset)});
 }
 
 template <class Precision, bool mixed>
@@ -1582,11 +1863,15 @@ void MACEFoundationCuda<Precision, mixed>::products()
         constexpr int BN = 32;
         long tiles = 0;
         bool n64 = true;
+        bool halves = split_large;
         for (const auto& g : queue) {
             tiles += (g.M + BM - 1)/BM*(g.N/BN);
             n64 = n64 and g.N%64 == 0;
+            halves = halves and g.us != nullptr;
         }
-        if (tiles > (n64 ? 40L : 80L)*num_sms) {
+        if ((tiles > (n64 ? 40L : 80L)*num_sms or rows_always) and halves)
+            row_batches(queue, num_sms, stream, two_stage);
+        else if (tiles > (n64 ? 40L : 80L)*num_sms) {
             const float one = 1;
             const float zero = 0;
             for (const auto& g : queue)
@@ -1704,8 +1989,10 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                 spline(values[p][f].get<std::vector<double>>(), derivs[p][f].get<std::vector<double>>(), h,
                        num_paths*C, f,
                                 table.data() + (long)p*K*4*num_paths*C);
-        if (not mixed) R1.upload(table, 0);
-        else {
+        if (not mixed) {
+            R1.upload(table, 0);
+            if (keep_compact) compact_table(table, (long)num_paths*C, (long)P*K);
+        } else {
             const long F = num_paths*C;
             const long B = (long)P*K;
             std::vector<Precision> c01(B*2*F);
@@ -1917,6 +2204,19 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
         CHECK(cudaFuncSetAttribute(k_gemm<128, 96, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    gemm_smem<128, 96>));
     }
+    // set_weight made the halves for row_batches
+    float_halves = std::is_same_v<Precision, float> and not mixed and tensor_cores;
+    if (float_halves) {
+        CHECK(cudaFuncSetAttribute(k_gemm<128, 128, 4, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   gemm_smem<128, 128>));
+        CHECK(cudaFuncSetAttribute(k_gemm<128, 64, 4, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   gemm_smem<128, 64>));
+        CHECK(cudaFuncSetAttribute(k_gemm<128, 112, 4, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   gemm_smem<128, 112>));
+        CHECK(cudaFuncSetAttribute(k_gemm<128, 96, 4, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   gemm_smem<128, 96>));
+        two_stage = two_stage_tiles(device);
+    }
     if (not blas) {
         CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CHECK(cublasCreate(&blas));
@@ -1939,6 +2239,44 @@ void MACEFoundationCuda<Precision, mixed>::set_weight(Weight& W, const std::vect
         for (long r = 0; r < rows; ++r)
             for (long c = 0; c < cols; ++c) t[off + c*rows + r] = v[off + r*cols + c];
     W.tw.upload(t, 0);
+    if constexpr (std::is_same_v<Precision, float>) {
+        if (not mixed and tensor_cores) {
+            // the halves for row_batches: every output of a block (a column of it for products without trans, a
+            // row with trans) with its own power of two, which un and ut undo
+            std::vector<__half> nh(v.size()), nl(v.size()), th(v.size()), tl(v.size());
+            std::vector<float> un, ut;
+            W.blocks.clear();
+            auto put = [](float x, int s, __half& hi, __half& lo) {
+                const float y = std::ldexp(x, s);
+                hi = __float2half_rn(y);
+                lo = __float2half_rn(y - __half2float(hi));
+            };
+            for (const auto& [off, rows, cols] : blocks) {
+                W.blocks.push_back({off, long(un.size()), long(ut.size())});
+                for (long c = 0; c < cols; ++c) {
+                    float m = 0;
+                    for (long r = 0; r < rows; ++r) m = std::max(m, std::abs(v[off + r*cols + c]));
+                    const int s = std::clamp(scale_shift(m), -100, 100);
+                    un.push_back(std::ldexp(1.f, -s));
+                    for (long r = 0; r < rows; ++r) put(v[off + r*cols + c], s, th[off + c*rows + r], tl[off + c*rows + r]);
+                }
+                for (long r = 0; r < rows; ++r) {
+                    float m = 0;
+                    for (long c = 0; c < cols; ++c) m = std::max(m, std::abs(v[off + r*cols + c]));
+                    const int s = std::clamp(scale_shift(m), -100, 100);
+                    ut.push_back(std::ldexp(1.f, -s));
+                    for (long c = 0; c < cols; ++c) put(v[off + r*cols + c], s, nh[off + r*cols + c], nl[off + r*cols + c]);
+                }
+            }
+            W.hi.upload(nh, 0);
+            W.lo.upload(nl, 0);
+            W.thi.upload(th, 0);
+            W.tlo.upload(tl, 0);
+            W.un.upload(un, 0);
+            W.ut.upload(ut, 0);
+            return;
+        }
+    }
     if (not (mixed and tensor_cores)) return;
     Precision m = 0;
     for (Precision x : v) m = std::max(m, std::abs(x));

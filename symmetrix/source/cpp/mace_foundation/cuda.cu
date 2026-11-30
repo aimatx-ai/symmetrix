@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -20,6 +24,9 @@ constexpr unsigned ERR_SHORT = 4;
 // most nodes of several structures in one launch (a structure alone may have more): the buffers of a node take
 // about half a megabyte in the widest preset
 constexpr int BATCH_NODES = 4096;
+// most nodes of the structures of compute_batch in one launch, while the device has the memory for it (BATCH_NODES
+// after it had not)
+constexpr int FORCE_NODES = 8192;
 // energies_of_similar keeps features of the first layer on the device, in at most this many bytes and slots, and
 // energies of atoms on the host, at most this many in each of two generations
 constexpr size_t POOL_BYTES = size_t(1) << 28;
@@ -35,6 +42,12 @@ constexpr size_t FAR_PLACES = size_t(1) << 15;
 constexpr int AHEAD = 8;
 // energies_of_similar keeps a second list of pairs and chooses between the two by this many bits for the positions
 constexpr size_t BASE_BITS = size_t(1) << 14;
+// compute_batch takes the nodes of a group in ranges, on two streams, only if the ranges have this many nodes or
+// more; it tries every way of launching a group size this many times (the first one not timed), and has a choice
+// for this many group sizes
+constexpr int RANGE_NODES = 128;
+constexpr int TUNE_ROUNDS = 4;
+constexpr size_t TUNED_SIZES = 4;
 
 // The energies energies_of_similar keeps for signatures: a table of places, of which an energy takes the one its
 // signature gives or the next free one after it. At most three places in four are taken.
@@ -139,12 +152,15 @@ struct SigSlots {
 };
 
 // uid, at and so are set where the atoms are copies of fewer distinct ones and first, j and S are the candidate pairs
-// of those: atom i is the copy of uid[i], and at[so[i] + u] is the copy of u in the structure of i, or -1
+// of those: atom i is the copy of uid[i], and at[so[i] + u] is the copy of u in the structure of i, or -1.
+// own is set where the atoms are those of several structures with a cell each: atom i is in structure own[i], and
+// the cell of that structure is the nine numbers from cell + 9*own[i]
 struct Atoms {
     const double *x, *cell;
     const int *first, *j, *S;
     double* f;
     const int *uid = nullptr, *at = nullptr, *so = nullptr;
+    const int* own = nullptr;
 };
 
 // the atom that the candidate pair c of atom i leads to, or -1 if the structure of i has no such atom
@@ -155,9 +171,74 @@ __device__ __forceinline__ int partner(const Atoms& A, int i, int c) {
 __device__ __forceinline__ void displacement(const Atoms& A, int i, int j, int c, double& dx, double& dy,
                                              double& dz) {
     const int* s = A.S + 3*c;
-    dx = A.x[3*j] - A.x[3*i] + s[0]*A.cell[0] + s[1]*A.cell[3] + s[2]*A.cell[6];
-    dy = A.x[3*j+1] - A.x[3*i+1] + s[0]*A.cell[1] + s[1]*A.cell[4] + s[2]*A.cell[7];
-    dz = A.x[3*j+2] - A.x[3*i+2] + s[0]*A.cell[2] + s[1]*A.cell[5] + s[2]*A.cell[8];
+    const double* cell = A.own ? A.cell + 9*A.own[i] : A.cell;
+    dx = A.x[3*j] - A.x[3*i] + s[0]*cell[0] + s[1]*cell[3] + s[2]*cell[6];
+    dy = A.x[3*j+1] - A.x[3*i+1] + s[0]*cell[1] + s[1]*cell[4] + s[2]*cell[7];
+    dz = A.x[3*j+2] - A.x[3*i+2] + s[0]*cell[2] + s[1]*cell[5] + s[2]*cell[8];
+}
+
+// the inverse of the 3x3 matrix a; false if it has none to speak of
+static bool inverse(const double* a, double* inv) {
+    const double c0 = a[4]*a[8] - a[5]*a[7];
+    const double c1 = a[5]*a[6] - a[3]*a[8];
+    const double c2 = a[3]*a[7] - a[4]*a[6];
+    const double det = a[0]*c0 + a[1]*c1 + a[2]*c2;
+    double size = 0;
+    for (int k = 0; k < 9; ++k) size = std::max(size, std::abs(a[k]));
+    if (not (std::abs(det) > 1e-6*size*size*size)) return false;
+    inv[0] = c0/det;
+    inv[1] = (a[2]*a[7] - a[1]*a[8])/det;
+    inv[2] = (a[1]*a[5] - a[2]*a[4])/det;
+    inv[3] = c1/det;
+    inv[4] = (a[0]*a[8] - a[2]*a[6])/det;
+    inv[5] = (a[2]*a[3] - a[0]*a[5])/det;
+    inv[6] = c2/det;
+    inv[7] = (a[1]*a[6] - a[0]*a[7])/det;
+    inv[8] = (a[0]*a[4] - a[1]*a[3])/det;
+    return true;
+}
+
+// Whether the candidate pairs found for n atoms at x0 in cell0, all that were within reach there, have every pair
+// that the atoms at x in cell have within r_cut. With F = cell0^-1 cell, the strain that takes one cell to the other
+// (positions and cell vectors in rows), an atom has moved by u = x - x0 F apart from the strain, and a pair that is
+// at d was at d0 = (d - u_j + u_i) F^-1 under the same shift: within |F^-1| (r_cut + 2 max |u|) if d is within
+// r_cut, where the norm of F^-1 is at most 1 + |F^-1 - 1| in the Frobenius norm. False, too, where that cannot be
+// told (a cell without an inverse that is not cell0).
+static bool covers(int n, const double* x, const double* cell, const double* x0, const double* cell0, double r_cut,
+                   double reach) {
+    double F[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double grow = 1;
+    if (not std::equal(cell, cell + 9, cell0)) {
+        double inv0[9], inv[9], back[9];
+        if (not inverse(cell0, inv0) or not inverse(cell, inv)) return false;
+        double off = 0;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) {
+                F[3*r+c] = inv0[3*r]*cell[c] + inv0[3*r+1]*cell[3+c] + inv0[3*r+2]*cell[6+c];
+                back[3*r+c] = inv[3*r]*cell0[c] + inv[3*r+1]*cell0[3+c] + inv[3*r+2]*cell0[6+c];
+                const double d = back[3*r+c] - (r == c ? 1.0 : 0.0);
+                off += d*d;
+            }
+        grow = 1 + std::sqrt(off);
+    }
+    // as far as an atom may have moved, with a margin for the rounding of all this
+    const double most = 0.5*((reach - 1e-6)/grow - r_cut);
+    if (not (most > 0)) return false;
+    for (int i = 0; i < n; ++i) {
+        double u2 = 0;
+        for (int c = 0; c < 3; ++c) {
+            const double u = x[3*i+c] - (x0[3*i]*F[c] + x0[3*i+1]*F[3+c] + x0[3*i+2]*F[6+c]);
+            u2 += u*u;
+        }
+        if (not (u2 <= most*most)) return false;
+    }
+    return true;
+}
+
+// the device memory of two buffers changes hands
+template <class T> void exchange(Buffer<T>& a, Buffer<T>& b) {
+    std::swap(a.p, b.p);
+    std::swap(a.n, b.n);
 }
 
 template <class real> __global__ void k_count(Model<real> M, Graph<real> G, Atoms A) {
@@ -293,6 +374,36 @@ template <class real> __global__ void k_forces(Model<real> M, Graph<real> G, Ato
     }
 }
 
+// k_outputs for the nodes of several structures: the energy and the virial of a node are added to the seven numbers
+// from out + 7*own[i] of the structure own[i] that has its atom i
+template <class real> __global__ void k_outputs_of(Graph<real> G, const int* own, double* out) {
+    const int n = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (n >= G.N) return;
+    double v[7] = {};
+    if (lane == 0) v[0] = G.node_energies[n];
+    for (int e = G.start[n] + lane; e < G.start[n+1]; e += 32) {
+        const real* g = G.geometry + 4*e;
+        const double x = g[1]*g[3];
+        const double y = g[2]*g[3];
+        const double z = g[0]*g[3];
+        const double fx = G.edge_forces[3*e];
+        const double fy = G.edge_forces[3*e+1];
+        const double fz = G.edge_forces[3*e+2];
+        v[1] += x*fx;
+        v[2] += y*fy;
+        v[3] += z*fz;
+        v[4] += 0.5*(x*fy + y*fx);
+        v[5] += 0.5*(x*fz + z*fx);
+        v[6] += 0.5*(y*fz + z*fy);
+    }
+    double* o = out + 7*own[G.atom[n]];
+    for (int c = 0; c < 7; ++c) {
+        const double s = warp_sum(v[c]);
+        if (lane == 0) atomicAdd(o + c, s);
+    }
+}
+
 // slot to[q] of pool, which has the num_LM rows of a slot one after the other, takes those of node q of src (the rows
 // of NS nodes)
 template <class real>
@@ -322,17 +433,21 @@ struct MACEFoundationCUDA : Evaluator {
                    double* forces, double* virial, double* energies) override;
     void compute_energies(int nsys, const int* first, const double* x, const int* numbers, const double* cells,
                           const bool* pbc, double* energy, bool* refused) override;
+    void compute_batch(int nsys, const int* first, const double* x, const int* numbers, const double* cells,
+                       const bool* pbc, double* energy, double* forces, double* virial, bool* refused) override;
     bool energies_of_batch(int, const int*, const double*, const int*, const double*, const bool*, double*);
     int energies_of_similar(int, const int*, const double*, const std::vector<int>&, const double*, const bool*,
                             double*);
     std::vector<int> elements(int, const int*) const;
-    void upload_graph(const std::vector<int>&, const NeighborList&);
-    template <class Sh> double compute_shape(int, const double*, const double*, double*, double*, double*);
+    void upload_graph(const std::vector<int>&, const NeighborList&, bool = true);
+    template <class Sh>
+    double compute_shape(int, const double*, const double*, double*, double*, double*, bool* = nullptr);
     template <class Sh> void forward_shape(int, const double*, const double*);
     template <class Sh> void forward_shared(int, int, int, int, const double*, const double*);
     template <class Sh>
     void compute_node_energies_forces(const Model<Precision>&, const Graph<Precision>&, const Atoms&, bool);
     template <class Sh> void passes(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
+    template <class Sh> void passes_ranged(const Model<Precision>&, const Graph<Precision>&, const Atoms&, int);
     void compute_edges(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
     void compute_forces(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
 
@@ -349,6 +464,68 @@ struct MACEFoundationCUDA : Evaluator {
     std::vector<double> node_energy;
     Buffer<double> xd, celld, fd, eatom;
     Buffer<int> nl_first, nl_j, nl_S;
+    // compute_batch: what is kept of the structure at a place of the call, for a call that has it there again (the
+    // next step of a simulation): its elements, and its candidate pairs, here and on the device, with the positions
+    // and the cell they were found for. n is -1 while it has no pairs, and device says whether the buffers of the
+    // structure have them. searched and typed are the stamps of the last search and of the last one that found
+    // other elements: no two searches of an evaluator have the same stamp.
+    struct Kept {
+        int n = -1;
+        std::vector<int> numbers, el;
+        bool pbc[3] = {false, false, false};
+        std::vector<double> x0;
+        double cell0[9] = {};
+        NeighborList nl;
+        Buffer<int> first, j, S;
+        bool device = false;
+        long searched = 0, typed = 0;
+    };
+    std::vector<std::unique_ptr<Kept>> kept;
+    long stamp = 0;
+    // compute_batch: structures s0 .. s1 - 1 of the call that are launched as one graph, without a pair between two
+    // of them. first has the first atom of each among the atoms of the group, and the end; el, own, nodes,
+    // node_elem and rows are what the launch uploads for those atoms (own: the structure of an atom, counted from
+    // s0). start, j and S are the candidate pairs of all of them, here and in the buffers d_first, d_j and d_S: the
+    // pairs of a structure are those of its Kept, with the atoms numbered in the group, in a region of j and S of
+    // its own, from begin on, that has room for some more pairs and -1 for the atom of a pair it does not have (the
+    // edge kernels pass over such a pair). So a structure that is searched again uploads its region and nothing
+    // else. typed and searched are the stamps of the structures whose elements and pairs the group has.
+    struct Group {
+        int s0 = -1, s1 = -1;
+        std::vector<int> first, begin;
+        std::vector<long> searched, typed;
+        std::vector<int> start, j, S;
+        std::vector<int> el, own, nodes, node_elem, rows;
+        std::vector<std::array<int, 3>> segments;
+        Buffer<int> d_first, d_j, d_S, d_own;
+    };
+    std::vector<std::unique_ptr<Group>> joined;
+    // the energy and the virial of each structure of a group; whether structures are launched as groups at all, and
+    // the most nodes of a group
+    Buffer<double> outs;
+    bool together = true;
+    int join_nodes = FORCE_NODES;
+    bool launch_group(Group&, int, int, const int*, const double*, const double*, double*, double*, double*);
+    double launch_kept(Kept&, const double*, const double*, double*, double*, bool&);
+    template <class Sh>
+    bool group_shape(const Group&, int, int, const double*, const double*, double*, double*, double*);
+    // group_shape: the ways a group of n nodes is launched, 1 for all nodes at once (passes) and k > 1 for k ranges
+    // of them on two streams (passes_ranged). A group size tries its ways in turn, TUNE_ROUNDS times, and keeps the
+    // one with the shortest time (best, after the first round); pick is -1 until then. aux is the second stream,
+    // fork_ev and join_ev the events between the two.
+    struct Choice {
+        int n = -1, calls = 0, pick = -1;
+        long used = 0;
+        std::vector<int> ways;
+        std::vector<double> best;
+    };
+    std::vector<Choice> choices;
+    long uses = 0;
+    int l2_bytes = -1;
+    cudaStream_t aux = nullptr;
+    cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+    int ranges_of(int n, long node_bytes);
+    void took(int n, double seconds);
     // energies_of_similar: the pairs of the distinct atoms that can be an edge, which are kept and brought up to
     // date from one launch to the next; the launches in a row that found no kept energy (see IDLE_LAUNCHES); the
     // maps from the atoms to the distinct ones, the nodes of the second layer, the slots that the rows of the
@@ -382,7 +559,7 @@ struct MACEFoundationCUDA : Evaluator {
 
 template <class Precision, bool mixed>
 MACEFoundationCUDA<Precision, mixed>::MACEFoundationCUDA(const std::string& file, double skin) : mace(file,
-        "MACEFoundation: "), skin(skin)
+        "MACEFoundation: ", std::is_same_v<Precision, float> and not mixed), skin(skin)
 {
 }
 
@@ -390,6 +567,9 @@ template <class Precision, bool mixed>
 MACEFoundationCUDA<Precision, mixed>::~MACEFoundationCUDA()
 {
     if (graph) cudaGraphExecDestroy(graph);
+    if (fork_ev) cudaEventDestroy(fork_ev);
+    if (join_ev) cudaEventDestroy(join_ev);
+    if (aux) cudaStreamDestroy(aux);
 }
 
 template <class Precision, bool mixed>
@@ -428,6 +608,432 @@ double MACEFoundationCUDA<Precision, mixed>::compute(int n, const double* x, con
     return energy;
 }
 
+// compute() for every structure of the call, with the candidate pairs of each kept on the device from one call to
+// the next. They are the pairs within r_cut + skin, in the order compute() has them, of the call that searched them,
+// and they are searched again when covers() does not find every pair within r_cut among them: until then (the steps
+// of a simulation, also one that strains the cell) a call uploads positions and cell, and the edge kernels pick the
+// pairs within r_cut as they do in compute(). Structures that follow each other are launched as one graph, in which
+// every structure has its own cell and its own sums (launch_group); a structure alone is launched as in compute().
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::compute_batch(int nsys, const int* first, const double* x,
+                                                           const int* numbers, const double* cells,
+                                                           const bool* pbc, double* energy, double* forces,
+                                                           double* virial, bool* refused)
+{
+    // the graph on the device is that of the last launch here: compute() builds its own again
+    natoms = -1;
+    kept.resize(nsys);
+    for (int s = 0; s < nsys; ++s) {
+        const int n = first[s + 1] - first[s];
+        const double* xs = x + 3*(size_t)first[s];
+        const int* zs = numbers + first[s];
+        const double* cell = cells + 9*s;
+        const bool* p = pbc + 3*s;
+        energy[s] = 0;
+        refused[s] = false;
+        std::fill(virial + 6*s, virial + 6*s + 6, 0.0);
+        if (n == 0) continue;
+        if (not kept[s]) kept[s] = std::make_unique<Kept>();
+        Kept& K = *kept[s];
+        const bool same = n == K.n and std::equal(zs, zs + n, K.numbers.begin()) and std::equal(p, p + 3, K.pbc);
+        if (same and covers(n, xs, cell, K.x0.data(), K.cell0, mace.r_cut, mace.r_cut + skin)) continue;
+        K.n = -1;
+        K.device = false;
+        if (not same) K.el = elements(n, zs);
+        neighbor_list(n, xs, cell, p, mace.r_cut + skin, K.nl);
+        K.numbers.assign(zs, zs + n);
+        std::copy(p, p + 3, K.pbc);
+        K.x0.assign(xs, xs + 3*(size_t)n);
+        std::copy(cell, cell + 9, K.cell0);
+        K.searched = ++stamp;
+        if (not same) K.typed = K.searched;
+        K.n = n;
+    }
+    // the structures in as few launches as join_nodes allows, of about as many nodes each
+    const int cap = join_nodes;
+    const int total = nsys > 0 ? first[nsys] - first[0] : 0;
+    const int parts = std::max(1, (total + cap - 1)/cap);
+    const int aim = (total + parts - 1)/parts;
+    size_t place = 0;
+    for (int s0 = 0; s0 < nsys;) {
+        int s1 = s0 + 1;
+        while (s1 < nsys and first[s1] - first[s0] < aim and first[s1 + 1] - first[s0] <= cap) ++s1;
+        int filled = 0;
+        for (int s = s0; s < s1; ++s) filled += first[s + 1] > first[s] ? 1 : 0;
+        bool done = filled == 0;
+        if (filled > 1 and together) {
+            if (joined.size() <= place) joined.resize(place + 1);
+            if (not joined[place]) joined[place] = std::make_unique<Group>();
+            done = launch_group(*joined[place], s0, s1, first, x, cells, energy, forces, virial);
+            ++place;
+        }
+        // one by one: a structure alone, and those of a launch that was not made or had a pair closer than r_min,
+        // which is flagged for the launch and not for its structure
+        if (not done)
+            for (int s = s0; s < s1; ++s) {
+                if (first[s + 1] == first[s]) continue;
+                bool close = false;
+                energy[s] = launch_kept(*kept[s], x + 3*(size_t)first[s], cells + 9*s, forces + 3*(size_t)first[s],
+                                        virial + 6*s, close);
+                refused[s] = close;
+            }
+        s0 = s1;
+    }
+}
+
+// the launch of compute() for a structure of compute_batch, which reads the pairs from the buffers of the structure;
+// close is set, and nothing else has a meaning, if a pair is closer than the model's r_min
+template <class Precision, bool mixed>
+double MACEFoundationCUDA<Precision, mixed>::launch_kept(Kept& K, const double* x, const double* cell,
+                                                         double* forces, double* virial, bool& close)
+{
+    double energy = 0;
+    exchange(nl_first, K.first);
+    exchange(nl_j, K.j);
+    exchange(nl_S, K.S);
+    try {
+        upload_graph(K.el, K.nl, not K.device);
+        K.device = true;
+        with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto sh) {
+            energy = this->template compute_shape<decltype(sh)>(K.n, x, cell, forces, virial, nullptr, &close);
+        });
+    } catch (...) {
+        exchange(nl_first, K.first);
+        exchange(nl_j, K.j);
+        exchange(nl_S, K.S);
+        throw;
+    }
+    exchange(nl_first, K.first);
+    exchange(nl_j, K.j);
+    exchange(nl_S, K.S);
+    return energy;
+}
+
+// The structures s0 .. s1 - 1 of compute_batch as one graph: the nodes of all of them by element, each with the
+// candidate pairs of its structure, the cell of its structure for the vectors of those pairs, and its energy and
+// virial added to the sums of its structure. The group keeps what it uploaded for a call that has the same
+// structures there again, and brings up to date what the searches changed. False, and nothing computed, if the
+// launch had a pair closer than the model's r_min or could not be made.
+template <class Precision, bool mixed>
+bool MACEFoundationCUDA<Precision, mixed>::launch_group(Group& g, int s0, int s1, const int* first, const double* x,
+                                                          const double* cells, double* energy, double* forces,
+                                                          double* virial)
+{
+    const int count = s1 - s0;
+    const int base = first[s0];
+    const int n = first[s1] - base;
+    const int T = mace.num_elements;
+    // what is kept of structure s0 + k, if it has atoms
+    auto of = [&](int k) -> const Kept* {
+        return first[s0 + k + 1] > first[s0 + k] ? kept[s0 + k].get() : nullptr;
+    };
+    bool known = g.s0 == s0 and g.s1 == s1;
+    for (int k = 0; known and k < count; ++k) {
+        const Kept* K = of(k);
+        known = g.first[k + 1] == first[s0 + k + 1] - base and g.typed[k] == (K ? K->typed : -1);
+    }
+    // the group has nothing until it has all of this call
+    g.s0 = -1;
+    long pairs = 0;
+    try {
+        if (not known) {
+            g.first.assign(count + 1, 0);
+            g.typed.assign(count, -1);
+            g.searched.assign(count, -1);
+            g.begin.clear();
+            g.el.resize(n);
+            g.own.resize(n);
+            for (int k = 0; k < count; ++k) {
+                g.first[k + 1] = first[s0 + k + 1] - base;
+                const Kept* K = of(k);
+                if (not K) continue;
+                std::copy(K->el.begin(), K->el.end(), g.el.begin() + g.first[k]);
+                std::fill(g.own.begin() + g.first[k], g.own.begin() + g.first[k + 1], k);
+                g.typed[k] = K->typed;
+            }
+            // nodes by element, as upload_graph has them
+            g.nodes.clear();
+            g.segments.clear();
+            for (int t = 0; t < T; ++t) {
+                const int b = int(g.nodes.size());
+                for (int i = 0; i < n; ++i) if (g.el[i] == t) g.nodes.push_back(i);
+                if (int(g.nodes.size()) > b) g.segments.push_back({b, int(g.nodes.size()), t});
+            }
+            g.node_elem.resize(n);
+            g.rows.resize(n);
+            for (int q = 0; q < n; ++q) {
+                g.node_elem[q] = g.el[g.nodes[q]];
+                g.rows[g.nodes[q]] = q;
+            }
+            g.d_own.queue(g.own, mace.stream);
+        }
+        // the regions stay while the pairs of every structure that was searched again go into its own
+        bool fits = int(g.begin.size()) == count + 1;
+        for (int k = 0; k < count; ++k) {
+            const Kept* K = of(k);
+            if (not K) continue;
+            const long m = long(K->nl.j.size());
+            pairs += m;
+            if (fits and g.searched[k] != K->searched and m > g.begin[k + 1] - g.begin[k]) fits = false;
+        }
+        if (not fits) {
+            long end = 0;
+            g.begin.assign(count + 1, 0);
+            for (int k = 0; k < count; ++k) {
+                const Kept* K = of(k);
+                const long m = K ? long(K->nl.j.size()) : 0;
+                g.begin[k] = int(end);
+                end += K ? m + m/8 + 32 : 0;
+                // more pairs than the offsets of a launch can count
+                if (end > (1L << 29)) return false;
+            }
+            g.begin[count] = int(end);
+            g.searched.assign(count, -1);
+            g.start.assign(n + 1, int(end));
+            g.j.assign(end, -1);
+            g.S.assign(3*(size_t)end, 0);
+            g.d_first.reserve(n + 1);
+            g.d_j.reserve(end);
+            g.d_S.reserve(3*(size_t)end);
+            CHECK(cudaMemcpyAsync(g.d_first.p + n, g.start.data() + n, sizeof(int), cudaMemcpyHostToDevice,
+                                  mace.stream));
+        }
+        for (int k = 0; k < count; ++k) {
+            const Kept* K = of(k);
+            if (not K or g.searched[k] == K->searched) continue;
+            const int a0 = g.first[k];
+            const int nk = g.first[k + 1] - a0;
+            const int b = g.begin[k];
+            const int room = g.begin[k + 1] - b;
+            const int m = int(K->nl.j.size());
+            for (int i = 0; i < nk; ++i) g.start[a0 + i] = b + K->nl.start[i];
+            for (int c = 0; c < m; ++c) g.j[b + c] = a0 + K->nl.j[c];
+            std::fill(g.j.begin() + (b + m), g.j.begin() + (b + room), -1);
+            std::copy(K->nl.S.begin(), K->nl.S.begin() + 3*(size_t)m, g.S.begin() + 3*(size_t)b);
+            CHECK(cudaMemcpyAsync(g.d_first.p + a0, g.start.data() + a0, (size_t)nk*sizeof(int),
+                                  cudaMemcpyHostToDevice, mace.stream));
+            CHECK(cudaMemcpyAsync(g.d_j.p + b, g.j.data() + b, (size_t)room*sizeof(int), cudaMemcpyHostToDevice,
+                                  mace.stream));
+            if (m > 0)
+                CHECK(cudaMemcpyAsync(g.d_S.p + 3*(size_t)b, g.S.data() + 3*(size_t)b, 3*(size_t)m*sizeof(int),
+                                      cudaMemcpyHostToDevice, mace.stream));
+            g.searched[k] = K->searched;
+        }
+        // the graph of the launch, as upload_graph sets it up; one wait for all the uploads
+        mace.segments = g.segments;
+        mace.N = n;
+        mace.NR = n;
+        mace.atom_of_node.queue(g.nodes, mace.stream);
+        mace.elem.queue(g.node_elem, mace.stream);
+        mace.row_of_atom.queue(g.rows, mace.stream);
+        mace.elem_all.queue(g.el, mace.stream);
+        CHECK(cudaStreamSynchronize(mace.stream));
+        xd.reserve(3*(size_t)n);
+        fd.reserve(3*(size_t)n);
+        eatom.reserve(n);
+        celld.reserve(9*(size_t)count);
+        outs.reserve(7*(size_t)count);
+
+        mace.reserve(std::max<long>(pairs, 1));
+        CHECK(cudaStreamSynchronize(mace.stream));
+    } catch (const std::runtime_error&) {
+        // no memory on the device for all of them at once, most likely: from here on in groups of BATCH_NODES, and
+        // after that fails too one by one, as there is for that if there is for anything
+        g.s0 = -1;
+        g.begin.clear();
+        if (join_nodes > BATCH_NODES)
+            join_nodes = BATCH_NODES;
+        else
+            together = false;
+        return false;
+    }
+    g.s0 = s0;
+    g.s1 = s1;
+    bool done = false;
+    // the products large enough for cuBLAS go to tensor cores, to float32 accuracy, in this launch only: a
+    // structure alone (compute(), calculate) and the energies are computed as before
+    struct Large {
+        bool& on;
+        Large(bool& flag, bool to) : on(flag) { on = to; }
+        ~Large() { on = false; }
+    } large(mace.split_large, mace.float_halves);
+    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto sh) {
+        done = this->template group_shape<decltype(sh)>(g, count, n, x + 3*(size_t)base, cells + 9*(size_t)s0,
+                                                        energy + s0, forces + 3*(size_t)base, virial + 6*(size_t)s0);
+    });
+    return done;
+}
+
+// compute_shape for the n atoms of the count structures of a group, which is on the device: energy has a number and
+// virial six for each structure. False, and nothing in them, if a pair is closer than the model's r_min.
+template <class Precision, bool mixed>
+template <class Sh>
+bool MACEFoundationCUDA<Precision, mixed>::group_shape(const Group& g, int count, int n, const double* x,
+                                                         const double* cells, double* energy, double* forces,
+                                                         double* virial)
+{
+    CHECK(cudaMemcpyAsync(xd, x, 3*(size_t)n*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+    CHECK(cudaMemcpyAsync(celld, cells, 9*(size_t)count*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+
+    // a launch with enough nodes for the Phi1 passes to take a block for each reads the second-layer table in the
+    // compact layout: those passes stream a block of it for every edge, and smaller launches (the GPU tests) and a
+    // structure alone (compute(), calculate, the model check) keep the full one
+    const bool compact = (long)n*groups<Sh> >= 16L*mace.num_sms;
+    const Model<Precision> M = compact ? mace.compact_model() : mace.model();
+    const Graph<Precision> G = mace.graph();
+    Atoms A{xd, celld, g.d_first.p, g.d_j.p, g.d_S.p, fd};
+    A.own = g.d_own.p;
+    // launched as they are: a graph is kept for the launches of compute() alone. A launch that is large enough for
+    // that (one block for each node in the Phi1 passes, products on tensor cores) may take its nodes in ranges on
+    // two streams, in the way that the timings of the first calls for its size found fastest
+    const bool tuned = compact and mace.float_halves;
+    const long node_bytes = (long)(Sh::gated ? num_lm + 3 : num_lm)*Sh::CN*sizeof(Precision);
+    const int ranges = tuned ? ranges_of(n, node_bytes) : 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (ranges > 1) passes_ranged<Sh>(M, G, A, ranges);
+    else passes<Sh>(M, G, A);
+
+    CHECK(cudaMemsetAsync(outs, 0, 7*(size_t)count*sizeof(double), mace.stream));
+    k_outputs_of<<<blocks(mace.N, WARPS), 32*WARPS, 0, mace.stream>>>(G, A.own, outs.p);
+    std::vector<double> out(7*(size_t)count);
+    CHECK(cudaMemcpyAsync(out.data(), outs, out.size()*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
+    CHECK(cudaMemcpyAsync(forces, A.f, 3*(size_t)n*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
+    CHECK(cudaStreamSynchronize(mace.stream));
+    if (*mace.err & ERR_SHORT) {
+        *mace.err = 0;
+        return false;
+    }
+    if (tuned) took(n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    for (int k = 0; k < count; ++k) {
+        energy[k] = out[7*(size_t)k];
+        std::copy(out.begin() + 7*(size_t)k + 1, out.begin() + 7*(size_t)k + 7, virial + 6*(size_t)k);
+    }
+    return true;
+}
+
+// The way a group of n nodes is launched (see Choice): 1, all nodes at once, and the numbers of ranges that give
+// each range a node array (node_bytes for a node) of a quarter, a half or all of the device's L2 cache, or two
+// ranges, where the ranges have RANGE_NODES or more
+template <class Precision, bool mixed>
+int MACEFoundationCUDA<Precision, mixed>::ranges_of(int n, long node_bytes)
+{
+    Choice* c = nullptr;
+    for (Choice& q : choices)
+        if (q.n == n) c = &q;
+    if (not c) {
+        if (choices.size() >= TUNED_SIZES)
+            choices.erase(std::min_element(choices.begin(), choices.end(),
+                                           [](const Choice& a, const Choice& b) { return a.used < b.used; }));
+        if (l2_bytes < 0) {
+            int device = 0;
+            int bytes = 0;
+            if (cudaGetDevice(&device) != cudaSuccess
+                or cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) != cudaSuccess) {
+                cudaGetLastError();
+                bytes = 0;
+            }
+            l2_bytes = bytes;
+        }
+        Choice q;
+        q.n = n;
+        q.ways = {1};
+        auto add = [&](long k) {
+            if (k >= 2 and n/k >= RANGE_NODES and std::find(q.ways.begin(), q.ways.end(), int(k)) == q.ways.end())
+                q.ways.push_back(int(k));
+        };
+        add(2);
+        if (l2_bytes > 0 and node_bytes > 0)
+            for (long f : {4L, 2L, 1L}) add(((long)n*node_bytes*f + l2_bytes - 1)/l2_bytes);
+        q.best.assign(q.ways.size(), std::numeric_limits<double>::infinity());
+        if (q.ways.size() == 1) q.pick = 0;
+        choices.push_back(q);
+        c = &choices.back();
+    }
+    c->used = ++uses;
+    if (c->pick >= 0) return c->ways[c->pick];
+    return c->ways[c->calls%c->ways.size()];
+}
+
+// the time of a launch of n nodes in the way ranges_of gave it
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::took(int n, double seconds)
+{
+    for (Choice& c : choices) {
+        if (c.n != n or c.pick >= 0) continue;
+        const int ways = int(c.ways.size());
+        const int w = c.calls%ways;
+        if (c.calls >= ways) c.best[w] = std::min(c.best[w], seconds);
+        if (++c.calls >= TUNE_ROUNDS*ways) c.pick = int(std::min_element(c.best.begin(), c.best.end()) - c.best.begin());
+    }
+}
+
+// passes() with the passes over nodes in k ranges of the nodes, taken in turn by the stream of the evaluator and
+// aux. Every node computes what it does in passes(): the ranges wait for each other only where a pass reads what
+// other nodes wrote (the features of the first layer for the edges of the second, the adjoints of those features
+// that the edges add to, and the forces), and the products of a range are those of all nodes cut by rows, on tensor
+// cores at every size (rows_always), which give a row what they give it in a product of any size.
+template <class Precision, bool mixed>
+template <class Sh>
+void MACEFoundationCUDA<Precision, mixed>::passes_ranged(const Model<Precision>& M, const Graph<Precision>& G,
+                                                         const Atoms& A, int k)
+{
+    if (not aux) {
+        CHECK(cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking));
+        CHECK(cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming));
+        CHECK(cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming));
+    }
+    const cudaStream_t home = mace.stream;
+    compute_edges(M, G, A);
+    // aux goes on from what the evaluator's stream has queued
+    auto branch = [&] {
+        CHECK(cudaEventRecord(fork_ev, home));
+        CHECK(cudaStreamWaitEvent(aux, fork_ev, 0));
+    };
+    // the evaluator's stream goes on from what aux has queued
+    auto gather = [&] {
+        CHECK(cudaEventRecord(join_ev, aux));
+        CHECK(cudaStreamWaitEvent(home, join_ev, 0));
+    };
+    struct Flag {
+        bool& on;
+        Flag(bool& flag) : on(flag) { on = true; }
+        ~Flag() { on = false; }
+    } rows(mace.rows_always);
+    // the passes of range c are queued on aux for odd c, with the evaluator's stream set to it meanwhile
+    struct Lane {
+        cudaStream_t& s;
+        const cudaStream_t keep;
+        Lane(cudaStream_t& stream, cudaStream_t to, bool use) : s(stream), keep(stream) { if (use) s = to; }
+        ~Lane() { s = keep; }
+    };
+    auto each = [&](auto&& f) {
+        for (int c = 0; c < k; ++c) {
+            Graph<Precision> R = G;
+            R.n0 = int((long)G.N*c/k);
+            R.n1 = int((long)G.N*(c + 1)/k);
+            Lane lane(mace.stream, aux, c%2 == 1);
+            f(R);
+        }
+    };
+    branch();
+    each([&](const Graph<Precision>& R) { mace.template compute_first_layer<Sh>(M, R); });
+    gather();
+    branch();
+    each([&](const Graph<Precision>& R) {
+        mace.template compute_second_layer<Sh>(M, R);
+        mace.template compute_readouts<Sh>(M, R);
+        mace.template reverse_second_layer<Sh>(M, R, false);
+    });
+    gather();
+    branch();
+    each([&](const Graph<Precision>& R) { mace.template reverse_second_layer_edges<Sh>(M, R); });
+    gather();
+    branch();
+    each([&](const Graph<Precision>& R) { mace.template reverse_first_layer<Sh>(M, R); });
+    gather();
+    compute_forces(M, G, A);
+}
+
 template <class Precision, bool mixed>
 std::vector<int> MACEFoundationCUDA<Precision, mixed>::elements(int n, const int* numbers) const
 {
@@ -454,9 +1060,11 @@ std::vector<int> MACEFoundationCUDA<Precision, mixed>::elements(int n, const int
     return el;
 }
 
-// the graph of the atoms with elements el and the candidate pairs nl: nodes by element, buffers, uploads
+// the graph of the atoms with elements el and the candidate pairs nl: nodes by element, buffers, uploads; without
+// pairs, the device has the pairs already
 template <class Precision, bool mixed>
-void MACEFoundationCUDA<Precision, mixed>::upload_graph(const std::vector<int>& el, const NeighborList& nl)
+void MACEFoundationCUDA<Precision, mixed>::upload_graph(const std::vector<int>& el, const NeighborList& nl,
+                                                        bool pairs)
 {
     const int n = int(el.size());
     const int T = mace.num_elements;
@@ -480,9 +1088,11 @@ void MACEFoundationCUDA<Precision, mixed>::upload_graph(const std::vector<int>& 
     mace.elem.queue(node_elem, mace.stream);
     mace.row_of_atom.queue(rows, mace.stream);
     mace.elem_all.queue(el, mace.stream);
-    nl_first.queue(nl.start, mace.stream);
-    nl_j.queue(nl.j, mace.stream);
-    nl_S.queue(nl.S, mace.stream);
+    if (pairs) {
+        nl_first.queue(nl.start, mace.stream);
+        nl_j.queue(nl.j, mace.stream);
+        nl_S.queue(nl.S, mace.stream);
+    }
     CHECK(cudaStreamSynchronize(mace.stream));
     xd.reserve(3*(size_t)n);
     fd.reserve(3*(size_t)n);
@@ -994,7 +1604,7 @@ void MACEFoundationCUDA<Precision, mixed>::forward_shared(int N1, int N2, int NR
 template <class Precision, bool mixed>
 template <class Sh>
 double MACEFoundationCUDA<Precision, mixed>::compute_shape(int n, const double* x, const double* cell, double* forces,
-                                                           double* virial, double* energies)
+                                                           double* virial, double* energies, bool* close)
 {
     CHECK(cudaMemcpyAsync(xd, x, 3*(size_t)n*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
     CHECK(cudaMemcpyAsync(celld, cell, 9*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
@@ -1008,7 +1618,7 @@ double MACEFoundationCUDA<Precision, mixed>::compute_shape(int n, const double* 
         G.edge_forces, G.Phi0, G.A0, G.M0, G.H1,
         G.Phi1, G.A1, G.H1_adj, G.A1_adj, G.dPhi1, G.M0_adj, G.A0_adj, G.Phi0_adj, G.s0, G.s1, G.dot0, G.dot1,
         G.node_energies, mace.scan_storage.p, G.X0, G.X1, G.Tg, G.T_adj, G.X_adj, G.B1, G.B1_adj, G.M0s_adj,
-        G.M1, G.M1_adj};
+        G.M1, G.M1_adj, (const void*)(long)mace.split_large};
     for (const auto& [b, e, t] : mace.segments)
         key.insert(key.end(), {(const void*)(long)b, (const void*)(long)e, (const void*)(long)t});
     // a graph is instantiated for a key that comes a second time in a row; the first time (other atoms, moved
@@ -1029,7 +1639,9 @@ double MACEFoundationCUDA<Precision, mixed>::compute_shape(int n, const double* 
     CHECK(cudaStreamSynchronize(mace.stream));
     if (*mace.err & ERR_SHORT) {
         *mace.err = 0;
-        throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
+        // a caller that asks is told, and takes nothing from the launch
+        if (not close) throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
+        *close = true;
     }
     std::copy(out + 1, out + 7, virial);
     return out[0];

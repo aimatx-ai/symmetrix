@@ -672,6 +672,29 @@ PYBIND11_MODULE(_mace_foundation, m)
                                       energy.mutable_data(), refused.mutable_data());
             }
             return py::make_tuple(energy, refused);
+        }, py::arg("x"), py::arg("numbers"), py::arg("cells"), py::arg("first"), py::arg("pbc"))
+        .def("compute_batch",
+             [](Evaluator& self, Array<double> x, Array<int> numbers, Array<double> cells, Array<int> first,
+                Array<bool> pbc) {
+            const int n = int(numbers.size());
+            const int nsys = int(first.size()) - 1;
+            if (nsys < 0 or x.size() != 3*n or cells.size() != 9*nsys or pbc.size() != 3*nsys)
+                throw std::invalid_argument("expected x[n][3], numbers[n], cells[s][3][3], first[s+1], pbc[s][3]");
+            const int* f = first.data();
+            bool ordered = f[0] == 0 and f[nsys] == n;
+            for (int s = 0; s < nsys; ++s) ordered = ordered and f[s] <= f[s + 1];
+            if (not ordered) throw std::invalid_argument("first must rise from 0 to the number of atoms");
+            Array<double> energy(nsys);
+            Array<double> forces({n, 3});
+            Array<double> virial({nsys, 6});
+            Array<bool> refused(nsys);
+            {
+                py::gil_scoped_release release;
+                self.compute_batch(nsys, f, x.data(), numbers.data(), cells.data(), pbc.data(),
+                                   energy.mutable_data(), forces.mutable_data(), virial.mutable_data(),
+                                   refused.mutable_data());
+            }
+            return py::make_tuple(energy, forces, virial, refused);
         }, py::arg("x"), py::arg("numbers"), py::arg("cells"), py::arg("first"), py::arg("pbc"));
 
     m.def("neighbor_list", [](Array<double> x, Array<double> cell, Array<bool> pbc, double cutoff) {

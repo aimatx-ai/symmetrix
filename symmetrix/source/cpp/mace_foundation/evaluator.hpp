@@ -40,6 +40,19 @@ struct Evaluator {
             refused[s] = false;
         }
     }
+    // compute_batch with the results left on the device, for a GPU evaluator: the energies [nsys], forces [n][3]
+    // and 3x3 stresses [nsys][3][3] (-virial/volume, volumes[s] the volume of structure s, zero for a structure
+    // that is not periodic in all directions), in float when single and in double otherwise, are written to the
+    // device memory at energy, forces and stress, after the work queued on the CUDA stream stream so far, and the
+    // work queued on that stream from the return on waits for them. 1 if so; 0 if a pair is closer than the model's
+    // r_min (nothing is written: compute_batch says which structure); -1 if the call is not served this way (the
+    // caller uses compute_batch). Here never served.
+    virtual int compute_batch_device(int nsys, const int* first, const double* x, const int* numbers,
+                                     const double* cells, const bool* pbc, const double* volumes, void* energy,
+                                     void* forces, void* stress, bool single, void* stream)
+    {
+        return -1;
+    }
 };
 
 std::unique_ptr<Evaluator> mace_foundation_cpu(const std::string& file, const std::string& dtype, double skin);

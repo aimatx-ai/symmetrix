@@ -105,6 +105,43 @@ class MACEFoundation(BaseCalculator):
             stress[periodic] = scaled[:, [[0, 3, 4], [3, 1, 5], [4, 5, 2]]]
         return energies, forces, stress, refused
 
+    def forces_into(self, positions, numbers, cells, first, energy, forces, stress, stream, dtype="float32", pbc=True):
+        """forces_of with the results written to memory on the GPU, without waiting for them.
+
+        energy, forces and stress are device addresses of nsys, 3 n and 9 nsys numbers of dtype ("float32" or
+        "float64"), and stream a CUDA stream: the results are written after the work queued on that stream so far,
+        and the work queued on it from the return on waits for them, so the caller can queue what it does with them
+        while the GPU computes them. Returns 1 if so; 0 if a pair is closer than the model's r_min, and -1 if the
+        call is not served this way (the structures do not make one launch, an evaluator other than the GPU one):
+        nothing is written then, and forces_of serves the call.
+        """
+        cells = np.ascontiguousarray(cells, dtype=np.float64).reshape(-1, 3, 3)
+        pbc = np.asarray(pbc, dtype=bool)
+        if pbc.ndim < 2:
+            flags = np.empty((len(cells), 3), dtype=bool)
+            flags[:] = pbc
+            pbc = flags
+        else:
+            pbc = np.ascontiguousarray(np.broadcast_to(pbc, (len(cells), 3)))
+        # the volumes forces_of divides the virials by
+        volumes = np.zeros(len(cells))
+        periodic = pbc.all(axis=1)
+        if periodic.any():
+            volumes[periodic] = np.abs(np.linalg.det(cells[periodic]))
+        return int(self.evaluator.compute_batch_device(
+            np.ascontiguousarray(positions, dtype=np.float64),
+            np.ascontiguousarray(numbers, dtype=np.int32),
+            cells,
+            np.ascontiguousarray(first, dtype=np.int32),
+            pbc,
+            volumes,
+            int(energy),
+            int(forces),
+            int(stress),
+            int(stream),
+            dtype == "float32",
+        ))
+
 
 class NequIPFoundation(BaseCalculator):
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]

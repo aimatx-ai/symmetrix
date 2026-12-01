@@ -695,7 +695,28 @@ PYBIND11_MODULE(_mace_foundation, m)
                                    refused.mutable_data());
             }
             return py::make_tuple(energy, forces, virial, refused);
-        }, py::arg("x"), py::arg("numbers"), py::arg("cells"), py::arg("first"), py::arg("pbc"));
+        }, py::arg("x"), py::arg("numbers"), py::arg("cells"), py::arg("first"), py::arg("pbc"))
+        .def("compute_batch_device",
+             [](Evaluator& self, Array<double> x, Array<int> numbers, Array<double> cells, Array<int> first,
+                Array<bool> pbc, Array<double> volumes, std::uintptr_t energy, std::uintptr_t forces,
+                std::uintptr_t stress, std::uintptr_t stream, bool single) {
+            const int n = int(numbers.size());
+            const int nsys = int(first.size()) - 1;
+            if (nsys < 0 or x.size() != 3*n or cells.size() != 9*nsys or pbc.size() != 3*nsys
+                or volumes.size() != nsys)
+                throw std::invalid_argument(
+                    "expected x[n][3], numbers[n], cells[s][3][3], first[s+1], pbc[s][3], volumes[s]");
+            const int* f = first.data();
+            bool ordered = f[0] == 0 and f[nsys] == n;
+            for (int s = 0; s < nsys; ++s) ordered = ordered and f[s] <= f[s + 1];
+            if (not ordered) throw std::invalid_argument("first must rise from 0 to the number of atoms");
+            py::gil_scoped_release release;
+            return self.compute_batch_device(nsys, f, x.data(), numbers.data(), cells.data(), pbc.data(),
+                                             volumes.data(), reinterpret_cast<void*>(energy),
+                                             reinterpret_cast<void*>(forces), reinterpret_cast<void*>(stress),
+                                             single, reinterpret_cast<void*>(stream));
+        }, py::arg("x"), py::arg("numbers"), py::arg("cells"), py::arg("first"), py::arg("pbc"), py::arg("volumes"),
+           py::arg("energy"), py::arg("forces"), py::arg("stress"), py::arg("stream"), py::arg("single"));
 
     m.def("neighbor_list", [](Array<double> x, Array<double> cell, Array<bool> pbc, double cutoff) {
         const int n = int(x.size()/3);

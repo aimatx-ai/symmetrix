@@ -425,6 +425,47 @@ __global__ void k_take(const real* pool, real* dst, int ND, const int* from, int
     for (int lm = 0; lm < num_LM; ++lm) dst[row(lm, q, ND)*width + k] = pool[((long)from[q]*num_LM + lm)*width + k];
 }
 
+// a double in T, rounded to nearest as a cast on the host rounds it (no flush of a subnormal float to zero, which
+// --use_fast_math would allow)
+template <class T> __device__ __forceinline__ T narrow(double v);
+template <> __device__ __forceinline__ float narrow<float>(double v) {
+    float r;
+    asm("cvt.rn.f32.f64 %0, %1;" : "=f"(r) : "d"(v));
+    return r;
+}
+template <> __device__ __forceinline__ double narrow<double>(double v) { return v; }
+
+// compute_batch_device: from the seven sums of each structure that k_outputs_of left in out (the energy, then the
+// virial xx yy zz xy xz yz), the energy and the 3x3 stress (-virial)/volume of each, as forces_of makes them on the
+// host; sys has the volume of a structure and whether it is periodic in all three directions (1 or 0), and a
+// structure that is not has a zero stress
+template <class T>
+__global__ void k_batch_outputs(int count, const double* out, const double* sys, T* energy, T* stress)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= 7*count) return;
+    const int s = i/7;
+    const int c = i%7;
+    const double sum = out[i];
+    if (c == 0) {
+        energy[s] = narrow<T>(sum);
+        return;
+    }
+    const double value = sys[2*s + 1] != 0 ? -sum/sys[2*s] : 0.0;
+    const int v = c - 1;
+    const int r = v == 3 or v == 4 ? 0 : v == 5 ? 1 : v;
+    const int q = v == 3 ? 1 : v == 4 or v == 5 ? 2 : v;
+    T* o = stress + 9*(long)s;
+    o[3*r + q] = narrow<T>(value);
+    o[3*q + r] = narrow<T>(value);
+}
+
+// dst[i] = src[i] in the type of dst, rounded to nearest
+template <class T> __global__ void k_narrow(const double* src, T* dst, long n) {
+    const long i = (long)blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = narrow<T>(src[i]);
+}
+
 template <class Precision, bool mixed>
 struct MACEFoundationCUDA : Evaluator {
     MACEFoundationCUDA(const std::string& file, double skin);
@@ -435,6 +476,10 @@ struct MACEFoundationCUDA : Evaluator {
                           const bool* pbc, double* energy, bool* refused) override;
     void compute_batch(int nsys, const int* first, const double* x, const int* numbers, const double* cells,
                        const bool* pbc, double* energy, double* forces, double* virial, bool* refused) override;
+    int compute_batch_device(int nsys, const int* first, const double* x, const int* numbers, const double* cells,
+                             const bool* pbc, const double* volumes, void* energy, void* forces, void* stress,
+                             bool single, void* stream) override;
+    void update_kept(int, const int*, const double*, const int*, const double*, const bool*);
     bool energies_of_batch(int, const int*, const double*, const int*, const double*, const bool*, double*);
     int energies_of_similar(int, const int*, const double*, const std::vector<int>&, const double*, const bool*,
                             double*);
@@ -505,10 +550,28 @@ struct MACEFoundationCUDA : Evaluator {
     Buffer<double> outs;
     bool together = true;
     int join_nodes = FORCE_NODES;
-    bool launch_group(Group&, int, int, const int*, const double*, const double*, double*, double*, double*);
+    // compute_batch_device: where a group writes its results (the caller's tensors on the device, in float when
+    // single, after the work queued on after so far), the volume and periodicity of each structure on the host (sys)
+    // and on the device, the sizes of group that are no longer being timed (ready), and the events that mark the
+    // caller's work before the call (ev_in), the edges of the launch (ev_edges, which passes and passes_ranged record
+    // in mark_edges) and its results (ev_out)
+    struct DeviceOut {
+        const double* sys;
+        void* energy;
+        void* forces;
+        void* stress;
+        bool single;
+        cudaStream_t after;
+    };
+    Buffer<double> sys_d;
+    std::vector<int> ready;
+    cudaEvent_t ev_in = nullptr, ev_edges = nullptr, ev_out = nullptr, mark_edges = nullptr;
+    bool launch_group(Group&, int, int, const int*, const double*, const double*, double*, double*, double*,
+                      const DeviceOut* = nullptr);
     double launch_kept(Kept&, const double*, const double*, double*, double*, bool&);
     template <class Sh>
-    bool group_shape(const Group&, int, int, const double*, const double*, double*, double*, double*);
+    bool group_shape(const Group&, int, int, const double*, const double*, double*, double*, double*,
+                     const DeviceOut* = nullptr);
     // group_shape: the ways a group of n nodes is launched, 1 for all nodes at once (passes) and k > 1 for k ranges
     // of them on two streams (passes_ranged). A group size tries its ways in turn, TUNE_ROUNDS times, and keeps the
     // one with the shortest time (best, after the first round); pick is -1 until then. aux is the second stream,
@@ -570,6 +633,8 @@ MACEFoundationCUDA<Precision, mixed>::~MACEFoundationCUDA()
     if (fork_ev) cudaEventDestroy(fork_ev);
     if (join_ev) cudaEventDestroy(join_ev);
     if (aux) cudaStreamDestroy(aux);
+    for (cudaEvent_t e : {ev_in, ev_edges, ev_out})
+        if (e) cudaEventDestroy(e);
 }
 
 template <class Precision, bool mixed>
@@ -620,35 +685,12 @@ void MACEFoundationCUDA<Precision, mixed>::compute_batch(int nsys, const int* fi
                                                            const bool* pbc, double* energy, double* forces,
                                                            double* virial, bool* refused)
 {
-    // the graph on the device is that of the last launch here: compute() builds its own again
-    natoms = -1;
-    kept.resize(nsys);
     for (int s = 0; s < nsys; ++s) {
-        const int n = first[s + 1] - first[s];
-        const double* xs = x + 3*(size_t)first[s];
-        const int* zs = numbers + first[s];
-        const double* cell = cells + 9*s;
-        const bool* p = pbc + 3*s;
         energy[s] = 0;
         refused[s] = false;
         std::fill(virial + 6*s, virial + 6*s + 6, 0.0);
-        if (n == 0) continue;
-        if (not kept[s]) kept[s] = std::make_unique<Kept>();
-        Kept& K = *kept[s];
-        const bool same = n == K.n and std::equal(zs, zs + n, K.numbers.begin()) and std::equal(p, p + 3, K.pbc);
-        if (same and covers(n, xs, cell, K.x0.data(), K.cell0, mace.r_cut, mace.r_cut + skin)) continue;
-        K.n = -1;
-        K.device = false;
-        if (not same) K.el = elements(n, zs);
-        neighbor_list(n, xs, cell, p, mace.r_cut + skin, K.nl);
-        K.numbers.assign(zs, zs + n);
-        std::copy(p, p + 3, K.pbc);
-        K.x0.assign(xs, xs + 3*(size_t)n);
-        std::copy(cell, cell + 9, K.cell0);
-        K.searched = ++stamp;
-        if (not same) K.typed = K.searched;
-        K.n = n;
     }
+    update_kept(nsys, first, x, numbers, cells, pbc);
     // the structures in as few launches as join_nodes allows, of about as many nodes each
     const int cap = join_nodes;
     const int total = nsys > 0 ? first[nsys] - first[0] : 0;
@@ -678,6 +720,96 @@ void MACEFoundationCUDA<Precision, mixed>::compute_batch(int nsys, const int* fi
                 refused[s] = close;
             }
         s0 = s1;
+    }
+}
+
+// compute_batch for a call that is one launch, with the results written to the caller's tensors on the device (see
+// Evaluator::compute_batch_device): the same kept pairs, group and passes as compute_batch. The host waits only for
+// the edges, which say whether a pair is closer than r_min; the stream of the caller waits for the results. Sizes of
+// launch that are still being timed (and so need the host to wait for the end) go through compute_batch.
+template <class Precision, bool mixed>
+int MACEFoundationCUDA<Precision, mixed>::compute_batch_device(int nsys, const int* first, const double* x,
+                                                                 const int* numbers, const double* cells,
+                                                                 const bool* pbc, const double* volumes, void* energy,
+                                                                 void* forces, void* stress, bool single,
+                                                                 void* stream)
+{
+    if (nsys < 2 or not together or first[0] != 0) return -1;
+    const int n = first[nsys];
+    if (n <= 0 or n > join_nodes) return -1;
+    int filled = 0;
+    for (int s = 0; s < nsys; ++s) filled += first[s + 1] > first[s] ? 1 : 0;
+    if (filled < 2 or std::find(ready.begin(), ready.end(), n) == ready.end()) return -1;
+    update_kept(nsys, first, x, numbers, cells, pbc);
+    std::vector<double> sys(2*(size_t)nsys);
+    for (int s = 0; s < nsys; ++s) {
+        sys[2*s] = volumes[s];
+        sys[2*s + 1] = pbc[3*s] and pbc[3*s + 1] and pbc[3*s + 2] ? 1.0 : 0.0;
+    }
+    if (not ev_in) {
+        CHECK(cudaEventCreateWithFlags(&ev_in, cudaEventDisableTiming));
+        CHECK(cudaEventCreateWithFlags(&ev_edges, cudaEventDisableTiming));
+        CHECK(cudaEventCreateWithFlags(&ev_out, cudaEventDisableTiming));
+    }
+    const DeviceOut dev{sys.data(), energy, forces, stress, single, static_cast<cudaStream_t>(stream)};
+    if (joined.empty()) joined.resize(1);
+    if (not joined[0]) joined[0] = std::make_unique<Group>();
+    struct Mark {
+        cudaEvent_t& on;
+        Mark(cudaEvent_t& slot, cudaEvent_t e) : on(slot) { on = e; }
+        ~Mark() { on = nullptr; }
+    };
+    bool done = false;
+    try {
+        Mark mark(mark_edges, ev_edges);
+        done = launch_group(*joined[0], 0, nsys, first, x, cells, nullptr, nullptr, nullptr, &dev);
+        if (done) CHECK(cudaEventSynchronize(ev_edges));
+    } catch (...) {
+        // nothing of this call is left running when the caller lets go of its tensors
+        cudaStreamSynchronize(mace.stream);
+        throw;
+    }
+    if (not done) return -1;
+    if (*mace.err & ERR_SHORT) {
+        CHECK(cudaStreamSynchronize(mace.stream));
+        *mace.err = 0;
+        return 0;
+    }
+    CHECK(cudaStreamWaitEvent(dev.after, ev_out, 0));
+    return 1;
+}
+
+// compute_batch and compute_batch_device: the candidate pairs of every structure of the call, kept from the call
+// before where covers() finds every pair within r_cut among them, searched again where it does not
+template <class Precision, bool mixed>
+void MACEFoundationCUDA<Precision, mixed>::update_kept(int nsys, const int* first, const double* x,
+                                                       const int* numbers, const double* cells, const bool* pbc)
+{
+    // the graph on the device is that of the last launch here: compute() builds its own again
+    natoms = -1;
+    kept.resize(nsys);
+    for (int s = 0; s < nsys; ++s) {
+        const int n = first[s + 1] - first[s];
+        const double* xs = x + 3*(size_t)first[s];
+        const int* zs = numbers + first[s];
+        const double* cell = cells + 9*s;
+        const bool* p = pbc + 3*s;
+        if (n == 0) continue;
+        if (not kept[s]) kept[s] = std::make_unique<Kept>();
+        Kept& K = *kept[s];
+        const bool same = n == K.n and std::equal(zs, zs + n, K.numbers.begin()) and std::equal(p, p + 3, K.pbc);
+        if (same and covers(n, xs, cell, K.x0.data(), K.cell0, mace.r_cut, mace.r_cut + skin)) continue;
+        K.n = -1;
+        K.device = false;
+        if (not same) K.el = elements(n, zs);
+        neighbor_list(n, xs, cell, p, mace.r_cut + skin, K.nl);
+        K.numbers.assign(zs, zs + n);
+        std::copy(p, p + 3, K.pbc);
+        K.x0.assign(xs, xs + 3*(size_t)n);
+        std::copy(cell, cell + 9, K.cell0);
+        K.searched = ++stamp;
+        if (not same) K.typed = K.searched;
+        K.n = n;
     }
 }
 
@@ -717,7 +849,7 @@ double MACEFoundationCUDA<Precision, mixed>::launch_kept(Kept& K, const double* 
 template <class Precision, bool mixed>
 bool MACEFoundationCUDA<Precision, mixed>::launch_group(Group& g, int s0, int s1, const int* first, const double* x,
                                                           const double* cells, double* energy, double* forces,
-                                                          double* virial)
+                                                          double* virial, const DeviceOut* dev)
 {
     const int count = s1 - s0;
     const int base = first[s0];
@@ -859,7 +991,8 @@ bool MACEFoundationCUDA<Precision, mixed>::launch_group(Group& g, int s0, int s1
     } large(mace.split_large, mace.float_halves);
     with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto sh) {
         done = this->template group_shape<decltype(sh)>(g, count, n, x + 3*(size_t)base, cells + 9*(size_t)s0,
-                                                        energy + s0, forces + 3*(size_t)base, virial + 6*(size_t)s0);
+                                                        energy + s0, forces + 3*(size_t)base, virial + 6*(size_t)s0,
+                                                        dev);
     });
     return done;
 }
@@ -870,7 +1003,7 @@ template <class Precision, bool mixed>
 template <class Sh>
 bool MACEFoundationCUDA<Precision, mixed>::group_shape(const Group& g, int count, int n, const double* x,
                                                          const double* cells, double* energy, double* forces,
-                                                         double* virial)
+                                                         double* virial, const DeviceOut* dev)
 {
     CHECK(cudaMemcpyAsync(xd, x, 3*(size_t)n*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
     CHECK(cudaMemcpyAsync(celld, cells, 9*(size_t)count*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
@@ -895,6 +1028,28 @@ bool MACEFoundationCUDA<Precision, mixed>::group_shape(const Group& g, int count
 
     CHECK(cudaMemsetAsync(outs, 0, 7*(size_t)count*sizeof(double), mace.stream));
     k_outputs_of<<<blocks(mace.N, WARPS), 32*WARPS, 0, mace.stream>>>(G, A.own, outs.p);
+    if (dev) {
+        // the results go to the caller's tensors, which the work queued on its stream so far may still use; nothing
+        // is waited for here (compute_batch_device learns from the edges whether a pair is closer than r_min)
+        sys_d.reserve(2*(size_t)count);
+        CHECK(cudaMemcpyAsync(sys_d, dev->sys, 2*(size_t)count*sizeof(double), cudaMemcpyHostToDevice, mace.stream));
+        CHECK(cudaEventRecord(ev_in, dev->after));
+        CHECK(cudaStreamWaitEvent(mace.stream, ev_in, 0));
+        const int sums = blocks(7L*count, 128);
+        const int atoms = blocks(3L*n, 256);
+        if (dev->single) {
+            k_batch_outputs<float><<<sums, 128, 0, mace.stream>>>(count, outs.p, sys_d.p,
+                    static_cast<float*>(dev->energy), static_cast<float*>(dev->stress));
+            k_narrow<float><<<atoms, 256, 0, mace.stream>>>(A.f, static_cast<float*>(dev->forces), 3L*n);
+        } else {
+            k_batch_outputs<double><<<sums, 128, 0, mace.stream>>>(count, outs.p, sys_d.p,
+                    static_cast<double*>(dev->energy), static_cast<double*>(dev->stress));
+            k_narrow<double><<<atoms, 256, 0, mace.stream>>>(A.f, static_cast<double*>(dev->forces), 3L*n);
+        }
+        CHECK(cudaGetLastError());
+        CHECK(cudaEventRecord(ev_out, mace.stream));
+        return true;
+    }
     std::vector<double> out(7*(size_t)count);
     CHECK(cudaMemcpyAsync(out.data(), outs, out.size()*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
     CHECK(cudaMemcpyAsync(forces, A.f, 3*(size_t)n*sizeof(double), cudaMemcpyDeviceToHost, mace.stream));
@@ -904,6 +1059,13 @@ bool MACEFoundationCUDA<Precision, mixed>::group_shape(const Group& g, int count
         return false;
     }
     if (tuned) took(n, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    // a size whose way of launching is settled may leave its results on the device from now on
+    bool settled = not tuned;
+    for (const Choice& c : choices) settled = settled or (c.n == n and c.pick >= 0);
+    if (settled and std::find(ready.begin(), ready.end(), n) == ready.end()) {
+        if (ready.size() >= 4*TUNED_SIZES) ready.erase(ready.begin());
+        ready.push_back(n);
+    }
     for (int k = 0; k < count; ++k) {
         energy[k] = out[7*(size_t)k];
         std::copy(out.begin() + 7*(size_t)k + 1, out.begin() + 7*(size_t)k + 7, virial + 6*(size_t)k);
@@ -984,6 +1146,7 @@ void MACEFoundationCUDA<Precision, mixed>::passes_ranged(const Model<Precision>&
     }
     const cudaStream_t home = mace.stream;
     compute_edges(M, G, A);
+    if (mark_edges) CHECK(cudaEventRecord(mark_edges, home));
     // aux goes on from what the evaluator's stream has queued
     auto branch = [&] {
         CHECK(cudaEventRecord(fork_ev, home));
@@ -1671,6 +1834,7 @@ void MACEFoundationCUDA<Precision, mixed>::passes(const Model<Precision>& M, con
                                                   const Atoms& A)
 {
     compute_edges(M, G, A);
+    if (mark_edges) CHECK(cudaEventRecord(mark_edges, mace.stream));
     mace.template compute_first_layer<Sh>(M, G);
     mace.template compute_second_layer<Sh>(M, G);
     mace.template compute_readouts<Sh>(M, G);
